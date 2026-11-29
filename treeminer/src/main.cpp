@@ -789,8 +789,9 @@ int main(int argc, const char *const *argv)
     std::unique_ptr<treeminer::HttpTransport> findTransport;
     std::unique_ptr<treeminer::SubmissionManager> submissionManager;
     // Last line of defense (audit finding A): when FindJournal::append throws, the find
-    // falls into this append-only fsync'd JSONL sink instead of being dropped, and the
-    // next boot drains it back into the journal (idempotent by key). Constructed
+    // falls into this append-only fsync'd JSONL sink instead of being dropped, and is
+    // drained back into the journal (idempotent by key) by the background importer as
+    // soon as the journal accepts writes again, or at the next boot. Constructed
     // unconditionally — it is inert until the first failure.
     treeminer::FallbackSink fallbackSink(globalJournalPath + ".fallback.jsonl");
     try {
@@ -813,17 +814,20 @@ int main(int argc, const char *const *argv)
         // Drain the last-resort sink BEFORE recovery so any find that fell into it while
         // SQLite was broken is counted and drained like every other journaled find this
         // boot. Import is idempotent by key; the file only exists if a previous run hit a
-        // journal write failure, so file_present alone is worth a warning.
+        // journal write failure, so file_present alone is worth a warning. Anything short
+        // of a clean pass (a malformed line is most likely a torn find; pending means the
+        // journal refused the import) is an error. From here on the same import runs in
+        // the background — see fallbackImporter below.
         const auto sinkStats = treeminer::FallbackSink::importInto(
-            *findJournal, globalJournalPath + ".fallback.jsonl");
+            *findJournal, fallbackSink.path());
         if (sinkStats.file_present) {
-            std::ostringstream drained;
-            drained << "fallback sink drained | imported=" << sinkStats.imported
-                    << " | malformed=" << sinkStats.malformed
-                    << " — a previous run could not write the journal; investigate why";
-            ConsoleLog::event(sinkStats.malformed > 0 ? ConsoleLog::Level::Error
-                                                      : ConsoleLog::Level::Warn,
-                              "JOURNAL", drained.str());
+            ConsoleLog::event(sinkStats.clean ? ConsoleLog::Level::Warn
+                                              : ConsoleLog::Level::Error,
+                              "JOURNAL",
+                              "fallback sink drained | " +
+                                  treeminer::FallbackSink::describe(sinkStats) +
+                                  " — a previous run could not write the journal; "
+                                  "investigate why");
         }
 
         auto rec = findJournal->recoverOnStartup();
@@ -944,6 +948,17 @@ int main(int argc, const char *const *argv)
                 globalNetworkState = state;
             });
         submissionManager->setDifficultyHintCallback([](std::uint32_t d) {
+            // The manager validates before calling; re-checked here because this cast
+            // feeds GPU batch sizing and the CPU workers directly.
+            if (!treeminer::isValidServerDifficulty(d)) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) {
+                    ConsoleLog::event(ConsoleLog::Level::Warn, "DIFFICULTY",
+                                      "ignored invalid server hint | value=" +
+                                          std::to_string(d));
+                }
+                return;
+            }
             std::lock_guard<std::mutex> lock(mtx);
             if (globalDifficulty != static_cast<int>(d)) {
                 globalDifficulty = static_cast<int>(d);
@@ -1031,7 +1046,49 @@ int main(int argc, const char *const *argv)
     std::thread uploadThread(uploadGpuInfos);
     uploadThread.detach();
 
-    SubmitCallback submitCallback = [&logger, &findJournal, &submissionManager, &fallbackSink](const std::string &hexsalt, const std::string &key, const std::string &hashed_pure, const std::uint32_t memory_cost, const size_t attempts, const float hashrate, const std::string &source) {
+    // Fallback-sink recovery WITHOUT a restart. A find in the sink is only worth anything
+    // while its difficulty is still current (minutes), and a rig under systemd runs for
+    // weeks, so the sink is re-imported in the background: every 30 s while anything is
+    // on disk (backing off to 4 min while the journal keeps refusing), and at once when
+    // the submit callback below sees a journal write succeed. The import runs on the
+    // importer's own thread; mining threads only ever set a flag. Declared after the
+    // journal and the submission manager so it is stopped and joined before either goes.
+    treeminer::FallbackImporter fallbackImporter(
+        *findJournal, fallbackSink.path(), treeminer::FallbackImporter::kDefaultInterval,
+        [&logger, &findJournal, &submissionManager,
+         stalledPasses = 0u](const treeminer::FallbackSink::ImportStats& stats) mutable {
+            const std::string summary = treeminer::FallbackSink::describe(stats);
+            if (stats.imported == 0 && stats.malformed == 0) {
+                // Journal still refusing writes. Say so, but not every pass.
+                if (stalledPasses++ % 10 == 0) {
+                    ConsoleLog::event(ConsoleLog::Level::Warn, "JOURNAL",
+                                      "fallback sink import deferred — journal still "
+                                      "refusing writes | " + summary);
+                }
+                return;
+            }
+            stalledPasses = 0;
+            ConsoleLog::event(stats.clean ? ConsoleLog::Level::Ok : ConsoleLog::Level::Error,
+                              "JOURNAL", "fallback sink imported while running | " + summary);
+            logger.log("FALLBACK SINK IMPORTED " + summary);
+            try {
+                const auto counts = findJournal->counts();
+                globalQueuedXnm = counts.queued_xen11;
+                globalQueuedXuni = counts.queued_xuni;
+            } catch (const treeminer::JournalError&) {
+                // The import itself is durable; the next outcome refreshes the display.
+            }
+            if (submissionManager) {
+                submissionManager->notifyFindAppended();
+            }
+        });
+    if (!fallbackImporter.running()) {
+        ConsoleLog::event(ConsoleLog::Level::Error, "JOURNAL",
+                          "fallback sink importer thread could not start — finds that "
+                          "fall into the sink will only be recovered at the next restart");
+    }
+
+    SubmitCallback submitCallback = [&logger, &findJournal, &submissionManager, &fallbackSink, &fallbackImporter](const std::string &hexsalt, const std::string &key, const std::string &hashed_pure, const std::uint32_t memory_cost, const size_t attempts, const float hashrate, const std::string &source) {
 
         // Immutable payload capture: the PHC string is assembled once from the parameters the
         // GPU batch actually used. Upstream re-hashed with globalDifficulty at submit time and
@@ -1064,11 +1121,18 @@ int main(int argc, const char *const *argv)
         try {
             journalId = findJournal->append(payload);
             journaled = true;
+            // The journal just proved it accepts writes: if earlier finds are sitting in
+            // the fallback sink, now is the time to bring them back. Only wakes the
+            // importer thread (which does nothing when the sink is empty).
+            fallbackImporter.notify();
         } catch (const treeminer::JournalError& e) {
             // Last line of defense: the fsync'd fallback sink. Its failure domain is
             // deliberately disjoint from SQLite's (no locks, no WAL, plain O_APPEND), so
-            // most journal failures still end in durable capture. The next boot imports
-            // the sink back into the journal (idempotent by key).
+            // most journal failures still end in durable capture. The background
+            // importer (above) brings the sink back into the journal as soon as the
+            // journal accepts writes again, and so does the next boot (idempotent by key).
+            // A true return means the record AND the sink file's directory entry are
+            // fsync'd; anything less comes back false and is treated as not captured.
             sunk = fallbackSink.append(payload);
             if (sunk) {
                 ConsoleLog::event(ConsoleLog::Level::Warn, "JOURNAL",

@@ -13,7 +13,9 @@
 // Confirmation-aware acks (PLAN §10.2): a 200 or duplicate is AcceptedUnconfirmed until
 // GET /get_block?key= finds the row (-> Acked). A 404 on lookup after a 200 is the
 // server's unconfirmed-200 (insert retries exhausted, gpage.py:492-494,515): the record goes
-// back to Pending and is resubmitted. If the lookup itself is unavailable, the record
+// back to Pending and is resubmitted — but only when the 404 body is the verifier's JSON
+// error (isBlockNotFoundBody); a proxy's HTML 404 is "lookup unavailable", or every
+// accepted find would be resubmitted forever. If the lookup itself is unavailable, the record
 // stays AcceptedUnconfirmed with a backed-off next_attempt_at and is re-driven later via
 // fetchAwaitingConfirmation (contract v1.1) — never silently presented as confirmed.
 // Confirmation retries run after the normal drain step, outside the drain-rate budget,
@@ -24,7 +26,7 @@
 // proxy, hostile MITM) can answer 200 to everything and would otherwise permanently
 // suppress resubmission of real finds. gpage.py:331-364 returns the stored row
 // (block_id/hash_to_verify/key/account/created_at) on 200, so we require a JSON body
-// whose "key" is byte-equal to the record's key, and — when present — a hash_to_verify
+// whose "key" is byte-equal to the record's key AND whose hash_to_verify is present and
 // byte-equal to the record's immutable hash. See confirmationMatches() below for the
 // per-failure semantics; no malformed 200 is ever an ack, and none ever demotes the
 // record to Pending either (the server may genuinely hold the row; only a real 404
@@ -127,8 +129,9 @@ public:
     // 404 proves the row is absent; resubmitting on a garbled body would double-spend
     // drain budget against a server that may genuinely hold the row).
     enum class ConfirmBodyCheck {
-        Confirmed,     // JSON object; "key" byte-equal; hash_to_verify absent or byte-equal
-        Malformed,     // not a JSON object, or no scalar "key" field — an untrusted 200
+        Confirmed,     // JSON object; "key" and "hash_to_verify" both present and byte-equal
+        Malformed,     // not a JSON object, or no scalar "key" / "hash_to_verify" field —
+                       // an untrusted 200 (a key-only echo proves nothing)
         KeyMismatch,   // describes some OTHER row: not a confirmation of ours
         HashMismatch,  // our key but a different stored hash — serious, logged at Error
     };
@@ -173,6 +176,7 @@ public:
     // owner installs it before start().
     void setFatalCallback(FatalCallback cb);
     // Called by the DifficultyService poller too, so trend tracking sees every sample.
+    // Values outside kMinServerDifficulty..kMaxServerDifficulty are ignored (logged once).
     void observeDifficulty(std::uint32_t difficulty);
     DifficultyTrend difficultyTrend() const { return trend_; }
     std::optional<std::uint32_t> lastObservedDifficulty() const;
@@ -235,6 +239,9 @@ public:
     // header comment and ConfirmBodyCheck). Exposed for unit tests.
     static ConfirmBodyCheck confirmationMatches(const FindRecord& record,
                                                 const std::string& body);
+    // Pure: is a /get_block 404 body the verifier's own "absent" answer (its JSON error
+    // envelope) rather than a proxy/WAF page? Only the former may demote to Pending.
+    static bool isBlockNotFoundBody(const std::string& body);
 
 private:
     void threadLoop_();
@@ -243,7 +250,9 @@ private:
     // and clears running_ so the loop (if any) exits. Safe from any thread; idempotent.
     void handleFatal_(const std::string& what);
     void trackServerDate_(const TransportResult& r);
-    void handleDifficultyBody_(const std::string& body);
+    // True only when the body carried a valid difficulty (which was then observed).
+    bool handleDifficultyBody_(const std::string& body);
+    void rejectDifficulty_(const char* source, const std::string& value);
     void emitOutcome_(const FindRecord& record, const Classification& classification,
                       std::optional<int> http_status);
     void emitNetworkState_();
@@ -281,6 +290,8 @@ private:
     std::optional<std::int64_t> difficulty_observed_at_ms_;
     std::atomic<std::int64_t> wire_401_hold_until_ms_{0};
     std::int32_t consecutive_wire_401_ = 0;  // submission thread only
+    // Latched by the first rejected difficulty value, cleared by the next valid one.
+    std::atomic<bool> invalid_difficulty_logged_{false};
     bool last_window_open_ = false;
 
     // Margin state. margin_kib_ is atomic because the mine loop reads it on every batch.

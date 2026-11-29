@@ -17,7 +17,11 @@
 //   401  "Hash verification failed."                    (gpage.py:519) => PermanentlyInvalid.
 //   429  => Pending; Retry-After honored by the caller (hint appended to reason).
 //   408/425/5xx/timeout/connect error/empty body        => Pending with backoff.
-//   anything else                                       => Quarantined (never silent-drop).
+//   unknown 4xx in the verifier's own JSON envelope     => Quarantined (never silent-drop).
+//   anything else (3xx, HTML/plain-text 200/4xx, ...)   => Pending with backoff: it came from
+//        a proxy/WAF/maintenance page, not the verifier, and proves nothing about the find.
+//        Quarantined and PermanentlyInvalid are terminal, so only a body that positively
+//        looks like the application's ({"message": ...} / {"error": ...}) may produce them.
 
 #include <cstdint>
 #include <optional>
@@ -50,8 +54,26 @@ std::optional<std::string> extractJsonField(const std::string& body, const std::
 // Structured parse first; the classifier falls back to raw-body substring matching.
 std::optional<std::string> extractJsonMessage(const std::string& body);
 
+// --- server-supplied difficulty validation (the ONE validator every source goes through:
+// the /difficulty poller, /difficulty bodies read here, 401 hints, the on-disk cache) ---
+//
+// Lower bound 8: Argon2 rejects memory costs below 8*p KiB and the miner runs p=1, so
+// nothing smaller can be a real difficulty. It is a protocol limit, deliberately not the
+// operator's submit floor (Config.min_submit_difficulty), which is policy and may be 0.
+// Upper bound 1e8 KiB (~95 GiB) matches what the difficulty cache has always accepted.
+constexpr std::uint32_t kMinServerDifficulty = 8;
+constexpr std::uint32_t kMaxServerDifficulty = 100000000;
+
+constexpr bool isValidServerDifficulty(std::uint64_t value) {
+    return value >= kMinServerDifficulty && value <= kMaxServerDifficulty;
+}
+
+// Strict parse of a difficulty value: the WHOLE string must be decimal digits (no sign,
+// whitespace or trailing text) and in range. "-1", "0", "1024junk", "" => nullopt.
+std::optional<std::uint32_t> parseServerDifficulty(const std::string& text);
+
 // Parse the first "m=<digits>" occurrence (the current-difficulty hint embedded in the 401
-// difficulty message, gpage.py:416). Returns nullopt when absent or out of uint32 range.
+// difficulty message, gpage.py:416). Returns nullopt when absent or not a valid difficulty.
 std::optional<std::uint32_t> parseDifficultyHint(const std::string& message);
 
 // Parse a Retry-After header value in delay-seconds form. HTTP-date form returns nullopt.

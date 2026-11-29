@@ -313,7 +313,27 @@ void SubmissionManager::emitNetworkState_() {
     }
 }
 
+void SubmissionManager::rejectDifficulty_(const char* source, const std::string& value) {
+    // Once per streak: a broken endpoint repeats itself every poll.
+    if (invalid_difficulty_logged_.exchange(true)) {
+        return;
+    }
+    ConsoleLog::event(ConsoleLog::Level::Warn, "DIFFICULTY",
+                      std::string("ignored invalid difficulty from ") + source + " ('" +
+                          value.substr(0, 32) + "'; accepted range " +
+                          std::to_string(kMinServerDifficulty) + ".." +
+                          std::to_string(kMaxServerDifficulty) +
+                          ") — keeping the last valid value");
+}
+
 void SubmissionManager::observeDifficulty(std::uint32_t difficulty) {
+    // Last line of defence for every caller (poller, hints, probes): a bogus low value
+    // here would un-park the whole ParkedDifficulty set against a floor that is not real.
+    if (!isValidServerDifficulty(difficulty)) {
+        rejectDifficulty_("observation", std::to_string(difficulty));
+        return;
+    }
+    invalid_difficulty_logged_.store(false);
     bool decreased = false;
     bool first_observation = false;
     std::optional<std::uint32_t> previous;
@@ -476,24 +496,29 @@ void SubmissionManager::trackServerDate_(const TransportResult& r) {
     }
 }
 
-void SubmissionManager::handleDifficultyBody_(const std::string& body) {
+bool SubmissionManager::handleDifficultyBody_(const std::string& body) {
     // gpage.py:115 — {"difficulty": "<N>"} (a JSON string).
     auto field = extractJsonField(body, "difficulty");
     if (!field) {
-        return;
+        rejectDifficulty_("/difficulty", "no difficulty field");
+        return false;
     }
-    if (auto d = parseDifficultyHint("m=" + *field)) {  // reuse the bounded digit parser
-        observeDifficulty(*d);
-        journal_.recordDifficulty(*d, isoUtc(wall_()));
-        std::function<void(std::uint32_t)> cb;
-        {
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            cb = difficulty_hint_cb_;
-        }
-        if (cb) {
-            cb(*d);
-        }
+    const std::optional<std::uint32_t> d = parseServerDifficulty(*field);
+    if (!d) {
+        rejectDifficulty_("/difficulty", *field);
+        return false;
     }
+    observeDifficulty(*d);
+    journal_.recordDifficulty(*d, isoUtc(wall_()));
+    std::function<void(std::uint32_t)> cb;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        cb = difficulty_hint_cb_;
+    }
+    if (cb) {
+        cb(*d);
+    }
+    return true;
 }
 
 std::string SubmissionManager::backoffTimeIso_(std::int32_t attempt_count,
@@ -523,9 +548,12 @@ SubmissionManager::ConfirmBodyCheck SubmissionManager::confirmationMatches(
     //   2. that key is byte-equal to the record's key (keys are lowercase 64-hex we
     //      generated ourselves and echo verbatim, so byte equality is the right test —
     //      any normalization here would only widen what an attacker may return), and
-    //   3. if the row carries hash_to_verify, it is byte-equal to the record's immutable
+    //   3. the row carries hash_to_verify and it is byte-equal to the record's immutable
     //      hash (the key is derived from the hash, so a mismatch means the server holds
     //      a DIFFERENT find under our key — credit theft or corruption, never ackable).
+    // The hash is REQUIRED: the key travels in the request URL, so a body that merely
+    // echoes it ({"key": "<ours>"}) is something any on-path party can fabricate, and
+    // Acked is terminal. The stored row always includes hash_to_verify.
     auto key = extractJsonField(body, "key");
     if (!key) {
         return ConfirmBodyCheck::Malformed;
@@ -533,12 +561,22 @@ SubmissionManager::ConfirmBodyCheck SubmissionManager::confirmationMatches(
     if (*key != record.payload.key) {
         return ConfirmBodyCheck::KeyMismatch;
     }
-    if (auto hash = extractJsonField(body, "hash_to_verify")) {
-        if (*hash != record.payload.hash_to_verify) {
-            return ConfirmBodyCheck::HashMismatch;
-        }
+    auto hash = extractJsonField(body, "hash_to_verify");
+    if (!hash) {
+        return ConfirmBodyCheck::Malformed;
+    }
+    if (*hash != record.payload.hash_to_verify) {
+        return ConfirmBodyCheck::HashMismatch;
     }
     return ConfirmBodyCheck::Confirmed;
+}
+
+bool SubmissionManager::isBlockNotFoundBody(const std::string& body) {
+    // The API sheet documents the 404 status but not its body, so the message text is
+    // deliberately not matched. What is required is the reference server's JSON error
+    // envelope ({"error": ...}, as its other /get_block errors use): enough to tell the
+    // verifier's "absent" from a proxy's HTML/plain-text 404, which must not demote.
+    return extractJsonField(body, "error").has_value();
 }
 
 namespace {
@@ -546,7 +584,7 @@ namespace {
 // One reason fragment per rejected-body case, appended to the record's status_reason so
 // the journal shows WHY a 200 was not trusted. All three outcomes keep the record
 // AcceptedUnconfirmed with the normal backoff: never Acked (nothing was proven), never
-// Pending (only a real 404 proves absence — the server may genuinely hold the row).
+// Pending (only the verifier's own 404 proves absence — it may genuinely hold the row).
 const char* confirmRejectReason(SubmissionManager::ConfirmBodyCheck check) {
     switch (check) {
         case SubmissionManager::ConfirmBodyCheck::KeyMismatch:
@@ -556,9 +594,18 @@ const char* confirmRejectReason(SubmissionManager::ConfirmBodyCheck check) {
             return "/get_block 200 has our key but a DIFFERENT hash_to_verify — refusing "
                    "to ack, remaining unconfirmed";
         default:
-            return "/get_block 200 body malformed or missing key — untrusted, remaining "
-                   "unconfirmed";
+            return "/get_block 200 body malformed or missing key/hash_to_verify — "
+                   "untrusted, remaining unconfirmed";
     }
+}
+
+// Why a lookup that neither confirmed nor proved absence left the record unconfirmed.
+const char* confirmUnavailableReason(const TransportResult& conf) {
+    if (conf.transport_ok && conf.http_status == 404) {
+        return "/get_block 404 is not the verifier's not-found answer (proxy page?) — "
+               "not resubmitting, remaining unconfirmed";
+    }
+    return "/get_block unavailable, remaining unconfirmed";
 }
 
 }  // namespace
@@ -612,8 +659,10 @@ SubmissionManager::StepResult SubmissionManager::probeStep_() {
         std::lock_guard<std::mutex> lk(state_mutex_);
         ++metrics_.probes;
     }
-    if (r.transport_ok && r.http_status == 200 && !isBlankBody(r.body)) {
-        handleDifficultyBody_(r.body);
+    // A 200 only counts when it carries a valid difficulty: a maintenance page answering
+    // 200 must not walk the breaker to HALF_OPEN and spend a real find on the test submit.
+    if (r.transport_ok && r.http_status == 200 && !isBlankBody(r.body) &&
+        handleDifficultyBody_(r.body)) {
         const auto before = breaker_.state();
         breaker_.onProbeSuccess();  // HALF_OPEN: next step admits one real submission
         logBreakerTransition_(before, breaker_.state(), "difficulty probe succeeded");
@@ -725,10 +774,8 @@ SubmissionManager::StepResult SubmissionManager::submitStep_() {
         if (!observed_at || now_mono - *observed_at > cfg_.difficulty_max_age_ms) {
             TransportResult d = transport_.difficulty();
             trackServerDate_(d);
-            const bool d_ok = d.transport_ok && d.http_status == 200 && !isBlankBody(d.body);
-            if (d_ok) {
-                handleDifficultyBody_(d.body);
-            }
+            const bool d_ok = d.transport_ok && d.http_status == 200 &&
+                              !isBlankBody(d.body) && handleDifficultyBody_(d.body);
             bool fresh = false;
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
@@ -782,6 +829,10 @@ SubmissionManager::StepResult SubmissionManager::submitStep_() {
     trackServerDate_(res);
     const int status = res.transport_ok ? res.http_status : kTransportError;
     Classification c = classify(status, res.body, rec->payload.kind, res.retry_after);
+    // Pending straight from the classifier (429 aside) means the verifier gave no usable
+    // answer: transport error, 5xx, or a proxy/WAF page. Captured before the confirmation
+    // lookup below, which can also set Pending after a perfectly healthy round trip.
+    const bool no_usable_answer = c.next_status == FindStatus::Pending && status != 429;
     const std::optional<std::uint32_t> known_difficulty_before_response =
         lastObservedDifficulty();
 
@@ -871,7 +922,8 @@ SubmissionManager::StepResult SubmissionManager::submitStep_() {
             next_attempt = backoffTimeIso_(rec->attempt_count, std::nullopt);
             std::lock_guard<std::mutex> lk(state_mutex_);
             ++metrics_.confirm_body_rejected;
-        } else if (conf.transport_ok && conf.http_status == 404) {
+        } else if (conf.transport_ok && conf.http_status == 404 &&
+                   isBlockNotFoundBody(conf.body)) {
             // The unconfirmed-200 (gpage.py:492-494,515): the server said saved, the lookup says
             // absent. Resubmit — replay is idempotent thanks to the UNIQUE key.
             c.next_status = FindStatus::Pending;
@@ -884,7 +936,7 @@ SubmissionManager::StepResult SubmissionManager::submitStep_() {
             // Lookup unavailable: remain AcceptedUnconfirmed with a backed-off
             // next_attempt_at so fetchAwaitingConfirmation re-drives it later
             // (contract v1.1) — never presented as confirmed (PLAN §10.2).
-            c.reason += "; /get_block unavailable, remaining unconfirmed";
+            c.reason += std::string("; ") + confirmUnavailableReason(conf);
             next_attempt = backoffTimeIso_(rec->attempt_count, std::nullopt);
         }
     }
@@ -945,9 +997,9 @@ SubmissionManager::StepResult SubmissionManager::submitStep_() {
     emitOutcome_(*rec, c, http_status);
 
     // Breaker + adaptive pacing.
-    const bool transport_failure = !res.transport_ok || res.http_status >= 500 ||
-                                   res.http_status == 408 || res.http_status == 425 ||
-                                   isBlankBody(res.body);
+    const bool transport_failure = no_usable_answer || !res.transport_ok ||
+                                   res.http_status >= 500 || res.http_status == 408 ||
+                                   res.http_status == 425 || isBlankBody(res.body);
     const bool accepted = c.next_status == FindStatus::Acked ||
                           c.next_status == FindStatus::AcceptedUnconfirmed;
     const auto breaker_before_outcome = breaker_.state();
@@ -1087,7 +1139,8 @@ SubmissionManager::StepResult SubmissionManager::confirmStep_() {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 ++metrics_.confirm_body_rejected;
             }
-        } else if (conf.transport_ok && conf.http_status == 404) {
+        } else if (conf.transport_ok && conf.http_status == 404 &&
+                   isBlockNotFoundBody(conf.body)) {
             // The unconfirmed-200, caught on retry: the row never became durable server-side.
             c.next_status = FindStatus::Pending;
             c.reason = "/get_block says ABSENT — server 200 was not durable, resubmitting";
@@ -1095,10 +1148,10 @@ SubmissionManager::StepResult SubmissionManager::confirmStep_() {
             std::lock_guard<std::mutex> lk(state_mutex_);
             ++metrics_.unconfirmed_200_detected;
         } else {
-            // Still unavailable (transport failure, 5xx, unexpected schema): stay
-            // AcceptedUnconfirmed and push the retry out with per-record backoff.
+            // Still unavailable (transport failure, 5xx, a 404 that is not the verifier's):
+            // stay AcceptedUnconfirmed and push the retry out with per-record backoff.
             c.next_status = FindStatus::AcceptedUnconfirmed;
-            c.reason = "/get_block unavailable, remaining unconfirmed (retry backoff)";
+            c.reason = std::string(confirmUnavailableReason(conf)) + " (retry backoff)";
             next_attempt = backoffTimeIso_(rec.attempt_count, std::nullopt);
         }
 

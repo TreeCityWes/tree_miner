@@ -851,12 +851,20 @@ int main() {
         using Check = SubmissionManager::ConfirmBodyCheck;
         treeminer::FindRecord rec;
         rec.payload = payload("aabb", FindKind::XEN11, 100000);
-        // The real row (gpage.py:331-364) confirms; hash_to_verify may legitimately be
-        // absent (older rows / XUNI table), and then the key alone decides.
+        // The real row (gpage.py:331-364) confirms.
         CHECK(SubmissionManager::confirmationMatches(rec, blockRow(rec.payload)) ==
               Check::Confirmed);
+        // A body that only echoes the key is NOT a confirmation: the key is in the request
+        // URL, so anyone on the plaintext path can produce it, and Acked is terminal. The
+        // stored row always carries hash_to_verify; without it nothing is proven.
         CHECK(SubmissionManager::confirmationMatches(rec, R"({"key": "aabb"})") ==
-              Check::Confirmed);
+              Check::Malformed);
+        CHECK(SubmissionManager::confirmationMatches(
+                  rec, R"({"key": "aabb", "block_id": 7, "account": "0x1111"})") ==
+              Check::Malformed);
+        CHECK(SubmissionManager::confirmationMatches(
+                  rec, R"({"key": "aabb", "hash_to_verify": {"nested": 1}})") ==
+              Check::Malformed);
         // Non-JSON, empty, HTML error pages, arrays, and key-less objects are all
         // Malformed: a body that identifies nothing can confirm nothing.
         CHECK(SubmissionManager::confirmationMatches(rec, "") == Check::Malformed);
@@ -1017,6 +1025,288 @@ int main() {
         CHECK(j.record(id).status == FindStatus::AcceptedUnconfirmed);
         CHECK_EQ(m.metrics().acked, 0u);
         CHECK_EQ(m.metrics().confirm_body_rejected, 2u);
+    }
+
+    TEST_CASE("initial confirm: a 200 that only echoes the key is never acked");
+    {
+        FakeJournal j;
+        FakeTransport t;
+        Clocks clk;
+        clk.wall = 1767227400000LL;
+        SubmissionManager m(j, t, testConfig(), [&] { return clk.mono; },
+                            [&] { return clk.wall; });
+        const auto p = payload("ff55", FindKind::XEN11, 100000);
+        auto id = j.append(p);
+        t.submit_queue.push_back(ok(200, kOk200));
+        t.confirm_queue.push_back(ok(200, R"({"key": "ff55"})"));  // forged ack
+        CHECK(m.runOnce() == StepResult::Submitted);
+        CHECK(j.record(id).status == FindStatus::AcceptedUnconfirmed);
+        CHECK(j.record(id).next_attempt_at.has_value());
+        CHECK_EQ(m.metrics().acked, 0u);
+        CHECK_EQ(m.metrics().confirm_body_rejected, 1u);
+        // Same on the retry path; the genuine row still acks afterwards.
+        clk.advance(3000);
+        t.confirm_queue.push_back(ok(200, R"({"key": "ff55"})"));
+        CHECK(m.runOnce() == StepResult::ConfirmRetried);
+        CHECK(j.record(id).status == FindStatus::AcceptedUnconfirmed);
+        CHECK_EQ(m.metrics().confirm_body_rejected, 2u);
+        clk.advance(10000);
+        t.confirm_queue.push_back(ok(200, blockRow(p)));
+        CHECK(m.runOnce() == StepResult::ConfirmRetried);
+        CHECK(j.record(id).status == FindStatus::Acked);
+    }
+
+    // =============================================================================
+    // A /get_block 404 demotes to Pending only when it is the verifier's own answer.
+    // =============================================================================
+
+    TEST_CASE("isBlockNotFoundBody accepts the verifier's JSON error, not proxy pages");
+    {
+        CHECK(SubmissionManager::isBlockNotFoundBody(
+            R"({"error": "Data not found for provided key"})"));
+        CHECK(SubmissionManager::isBlockNotFoundBody(R"({"error": "not found"})"));
+        CHECK(!SubmissionManager::isBlockNotFoundBody(""));
+        CHECK(!SubmissionManager::isBlockNotFoundBody("Not Found"));
+        CHECK(!SubmissionManager::isBlockNotFoundBody(
+            "<html><head><title>404 Not Found</title></head><body>nginx</body></html>"));
+        CHECK(!SubmissionManager::isBlockNotFoundBody(R"({"status": 404})"));
+        CHECK(!SubmissionManager::isBlockNotFoundBody(R"([{"error": "x"}])"));
+    }
+
+    TEST_CASE("initial confirm: a proxy's HTML 404 does not resubmit");
+    {
+        FakeJournal j;
+        FakeTransport t;
+        Clocks clk;
+        clk.wall = 1767227400000LL;
+        SubmissionManager m(j, t, testConfig(), [&] { return clk.mono; },
+                            [&] { return clk.wall; });
+        const auto p = payload("nf11", FindKind::XEN11, 100000);
+        auto id = j.append(p);
+        t.submit_queue.push_back(ok(200, kOk200));
+        t.confirm_queue.push_back(
+            ok(404, "<html><head><title>404 Not Found</title></head></html>"));
+        CHECK(m.runOnce() == StepResult::Submitted);
+        CHECK(j.record(id).status == FindStatus::AcceptedUnconfirmed);
+        CHECK_STREQ(j.record(id).next_attempt_at.value_or(""),
+                    SubmissionManager::isoUtc(clk.wall + 2000));
+        CHECK_EQ(m.metrics().unconfirmed_200_detected, 0u);
+        CHECK(j.record(id).status_reason.find("not the verifier's") != std::string::npos);
+        // However long the proxy keeps answering, the find is never POSTed again.
+        for (int i = 0; i < 5; ++i) {
+            clk.advance(600000);
+            t.confirm_queue.push_back(ok(404, "Not Found"));
+            CHECK(m.runOnce() == StepResult::ConfirmRetried);
+            CHECK(j.record(id).status == FindStatus::AcceptedUnconfirmed);
+        }
+        CHECK_EQ(t.submitted_keys.size(), static_cast<std::size_t>(1));
+        CHECK_EQ(m.metrics().unconfirmed_200_detected, 0u);
+        // The verifier's real answers still work once it is reachable again.
+        clk.advance(600000);
+        t.confirm_queue.push_back(ok(200, blockRow(p)));
+        CHECK(m.runOnce() == StepResult::ConfirmRetried);
+        CHECK(j.record(id).status == FindStatus::Acked);
+    }
+
+    // =============================================================================
+    // Infrastructure responses on /verify: retry, open the breaker, throttle the drain.
+    // =============================================================================
+
+    TEST_CASE("HTML 403s never quarantine: finds stay Pending, breaker opens, drain throttles");
+    {
+        FakeJournal j;
+        FakeTransport t;
+        Clocks clk;
+        clk.wall = 1767227400000LL;  // 00:30 — XUNI window closed
+        SubmissionManager m(j, t, testConfig(), [&] { return clk.mono; },
+                            [&] { return clk.wall; });
+        const auto p1 = payload("in11", FindKind::XEN11, 100000);
+        const auto p2 = payload("in22", FindKind::XEN11, 100000);
+        const auto p3 = payload("in33", FindKind::XEN11, 100000);
+        auto a = j.append(p1);
+        auto b = j.append(p2);
+        auto c3 = j.append(p3);
+        const char* kWaf = "<html><body><h1>403 Forbidden</h1></body></html>";
+
+        t.submit_queue.push_back(ok(403, kWaf));
+        CHECK(m.runOnce() == StepResult::Submitted);
+        CHECK(j.record(a).status == FindStatus::Pending);
+        CHECK_STREQ(j.record(a).next_attempt_at.value_or(""),
+                    SubmissionManager::isoUtc(clk.wall + 2000));  // per-record backoff
+        CHECK(m.drainRatePerSecond() < 1.0);  // throttled, not doubled
+        CHECK(m.breakerState() == CircuitBreaker::State::Closed);
+
+        clk.advance(5000);
+        t.submit_queue.push_back(ok(404, "<html>404 Not Found</html>"));
+        CHECK(m.runOnce() == StepResult::Submitted);
+        clk.advance(5000);
+        t.submit_queue.push_back(ok(400, "<html>400 Bad Request</html>"));
+        CHECK(m.runOnce() == StepResult::Submitted);
+
+        // Three unusable answers in a row: same as three transport failures.
+        CHECK(m.breakerState() == CircuitBreaker::State::Open);
+        CHECK_EQ(m.metrics().quarantined, 0u);
+        CHECK_EQ(j.counts().quarantined, static_cast<std::size_t>(0));
+        CHECK_EQ(j.counts().pending, static_cast<std::size_t>(3));
+        CHECK_EQ(static_cast<int>(m.drainRatePerSecond() * 100), 25);  // at the floor
+        CHECK(t.confirmed_keys.empty());
+
+        // Recovery: valid probe, then everything drains and acks.
+        clk.advance(6000);
+        t.difficulty_queue.push_back(ok(200, R"({"difficulty": "100000"})"));
+        CHECK(m.runOnce() == StepResult::Probed);
+        CHECK(m.breakerState() == CircuitBreaker::State::HalfOpen);
+        for (const auto* p : {&p1, &p2, &p3}) {  // oldest-first drain order
+            clk.advance(600000);
+            t.submit_queue.push_back(ok(200, kOk200));
+            t.confirm_queue.push_back(ok(200, blockRow(*p)));
+            CHECK(m.runOnce() == StepResult::Submitted);
+        }
+        CHECK(j.record(a).status == FindStatus::Acked);
+        CHECK(j.record(b).status == FindStatus::Acked);
+        CHECK(j.record(c3).status == FindStatus::Acked);
+        CHECK(m.breakerState() == CircuitBreaker::State::Closed);
+    }
+
+    TEST_CASE("an application-JSON 400 still quarantines and still counts as a healthy trip");
+    {
+        FakeJournal j;
+        FakeTransport t;
+        Clocks clk;
+        clk.wall = 1767227400000LL;
+        SubmissionManager m(j, t, testConfig(), [&] { return clk.mono; },
+                            [&] { return clk.wall; });
+        auto id = j.append(payload("in44", FindKind::XEN11, 100000));
+        t.submit_queue.push_back(ok(400, R"({"error": "Invalid key format"})"));
+        CHECK(m.runOnce() == StepResult::Submitted);
+        CHECK(j.record(id).status == FindStatus::Quarantined);
+        CHECK(m.drainRatePerSecond() > 1.0);
+        CHECK(m.breakerState() == CircuitBreaker::State::Closed);
+    }
+
+    // =============================================================================
+    // Server-supplied difficulty is validated before anything acts on it.
+    // =============================================================================
+
+    TEST_CASE("an HTML 200 from /difficulty is not a successful probe");
+    {
+        FakeJournal j;
+        FakeTransport t;
+        Clocks clk;
+        clk.wall = 1767227400000LL;
+        SubmissionManager m(j, t, testConfig(), [&] { return clk.mono; },
+                            [&] { return clk.wall; });
+        std::vector<std::uint32_t> hints;
+        m.setDifficultyHintCallback([&](std::uint32_t d) { hints.push_back(d); });
+        const auto p = payload("pr11", FindKind::XEN11, 100000);
+        auto id = j.append(p);
+        for (int i = 0; i < 3; ++i) {
+            if (i > 0) {
+                clk.advance(60000);
+            }
+            t.submit_queue.push_back(down());
+            CHECK(m.runOnce() == StepResult::Submitted);
+        }
+        CHECK(m.breakerState() == CircuitBreaker::State::Open);
+
+        // Maintenance page: 200, but no difficulty in it. The breaker must stay OPEN, so
+        // no real find is spent on a half-open test submit into the maintenance page.
+        clk.advance(6000);
+        t.difficulty_queue.push_back(
+            ok(200, "<html><body>Down for maintenance, back soon</body></html>"));
+        CHECK(m.runOnce() == StepResult::Probed);
+        CHECK(m.breakerState() == CircuitBreaker::State::Open);
+        // JSON-shaped, still not a difficulty.
+        const char* bad_bodies[] = {
+            R"({"status": "ok"})",          R"({"difficulty": "0"})",
+            R"({"difficulty": "-1"})",      R"({"difficulty": "1024junk"})",
+            R"({"difficulty": "7"})",       R"({"difficulty": "100000001"})",
+            R"({"difficulty": -5})",        R"({"difficulty": ""})",
+            R"({"difficulty": "99999999999999999999"})",
+        };
+        for (const char* body : bad_bodies) {
+            clk.advance(120000);
+            t.difficulty_queue.push_back(ok(200, body));
+            CHECK(m.runOnce() == StepResult::Probed);
+            CHECK(m.breakerState() == CircuitBreaker::State::Open);
+        }
+        CHECK(!m.lastObservedDifficulty().has_value());
+        CHECK(hints.empty());
+        CHECK(j.difficulty_log.empty());
+        CHECK(j.unpark_difficulty_calls.empty());
+        CHECK_EQ(t.submitted_keys.size(), static_cast<std::size_t>(3));
+
+        // A real answer is still accepted afterwards.
+        clk.advance(120000);
+        t.difficulty_queue.push_back(ok(200, R"({"difficulty": "100000"})"));
+        CHECK(m.runOnce() == StepResult::Probed);
+        CHECK(m.breakerState() == CircuitBreaker::State::HalfOpen);
+        CHECK_EQ(m.lastObservedDifficulty().value_or(0), 100000u);
+        CHECK_EQ(hints.size(), static_cast<std::size_t>(1));
+        (void)id;
+    }
+
+    TEST_CASE("invalid difficulty values keep the last valid observation and unpark nothing");
+    {
+        FakeJournal j;
+        FakeTransport t;
+        Clocks clk;
+        clk.wall = 1767227400000LL;
+        auto cfg = testConfig();
+        cfg.pre_park_below_difficulty = true;
+        cfg.difficulty_max_age_ms = 3000;
+        SubmissionManager m(j, t, cfg, [&] { return clk.mono; }, [&] { return clk.wall; });
+        std::vector<std::uint32_t> hints;
+        m.setDifficultyHintCallback([&](std::uint32_t d) { hints.push_back(d); });
+        m.observeDifficulty(100000);
+        CHECK_EQ(j.unpark_difficulty_calls.size(), static_cast<std::size_t>(1));
+
+        // Direct observations (the poller's path): zero, sub-Argon2, oversized.
+        m.observeDifficulty(0);
+        m.observeDifficulty(7);
+        m.observeDifficulty(100000001u);
+        m.observeDifficulty(4294967295u);  // what a negative int becomes after the cast
+        CHECK_EQ(m.lastObservedDifficulty().value_or(0), 100000u);
+        CHECK(m.difficultyTrend() == treeminer::DifficultyTrend::Unknown);
+        CHECK_EQ(j.unpark_difficulty_calls.size(), static_cast<std::size_t>(1));
+
+        // The pre-submit refresh: a garbage-suffixed value is not an observation, so the
+        // find is not submitted and not parked against it.
+        auto id = j.append(payload("dv11", FindKind::XEN11, 100000));
+        clk.advance(8000);
+        t.difficulty_queue.push_back(ok(200, R"({"difficulty": "1024junk"})"));
+        CHECK(m.runOnce() == StepResult::Idle);
+        CHECK(t.submitted_keys.empty());
+        CHECK(j.record(id).status == FindStatus::Pending);
+        CHECK_EQ(m.lastObservedDifficulty().value_or(0), 100000u);
+        CHECK_EQ(m.metrics().difficulty_refresh_failures, static_cast<std::uint64_t>(1));
+        CHECK(hints.empty());
+        CHECK(j.difficulty_log.empty());
+        CHECK_EQ(j.unpark_difficulty_calls.size(), static_cast<std::size_t>(1));
+
+        // The boundary value itself is accepted.
+        m.observeDifficulty(treeminer::kMinServerDifficulty);
+        CHECK_EQ(m.lastObservedDifficulty().value_or(0), 8u);
+    }
+
+    TEST_CASE("a 401 difficulty rejection with m=0 parks the find but observes nothing");
+    {
+        FakeJournal j;
+        FakeTransport t;
+        Clocks clk;
+        clk.wall = 1767227400000LL;
+        SubmissionManager m(j, t, testConfig(), [&] { return clk.mono; },
+                            [&] { return clk.wall; });
+        std::vector<std::uint32_t> hints;
+        m.setDifficultyHintCallback([&](std::uint32_t d) { hints.push_back(d); });
+        auto id = j.append(payload("dv22", FindKind::XEN11, 100000));
+        t.submit_queue.push_back(ok(401, R"({"message": "Hash does not contain 'm=0'."})"));
+        CHECK(m.runOnce() == StepResult::Submitted);
+        CHECK(j.record(id).status == FindStatus::ParkedDifficulty);
+        CHECK(hints.empty());
+        CHECK(!m.lastObservedDifficulty().has_value());
+        CHECK(j.difficulty_log.empty());
+        CHECK(j.unpark_difficulty_calls.empty());
     }
 
     // =============================================================================
