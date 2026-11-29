@@ -7,15 +7,21 @@
 
 #include "journal/FallbackSink.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <io.h>
@@ -23,6 +29,7 @@
 #include <fcntl.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -327,9 +334,11 @@ std::string serialize(const FoundPayload& payload) {
 // need to know that the bytes are on stable storage before append() returns.
 // ---------------------------------------------------------------------------------------
 
+// Opened read-write, not write-only, so append() can look at the file's last byte through
+// the same descriptor (see tailLacksNewline).
 #ifdef _WIN32
 int openAppend(const char* path, bool exclusive) {
-    const int flags = _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY |
+    const int flags = _O_RDWR | _O_CREAT | _O_APPEND | _O_BINARY |
                       (exclusive ? _O_EXCL : 0);
     return ::_open(path, flags, _S_IREAD | _S_IWRITE);
 }
@@ -344,11 +353,29 @@ int writeAll(int fd, const char* data, std::size_t size) {
 }
 int syncFd(int fd)  { return ::_commit(fd); }
 int closeFd(int fd) { return ::_close(fd); }
+// True when the file is non-empty and does not end in '\n' — a torn tail. With _O_APPEND
+// every write seeks to the end first, so moving the position here is harmless.
+bool tailLacksNewline(int fd) {
+    if (::_lseeki64(fd, -1, SEEK_END) < 0) return false;  // empty, or not seekable
+    char last = '\n';
+    return ::_read(fd, &last, 1) == 1 && last != '\n';
+}
+// No advisory locking and no rename-while-open on Windows: the process-wide append lock
+// is the whole story there.
+int openForRecord(const std::string& path, bool& created) {
+    created = true;
+    int fd = openAppend(path.c_str(), /*exclusive=*/true);
+    if (fd < 0) {
+        created = false;
+        fd = openAppend(path.c_str(), /*exclusive=*/false);
+    }
+    return fd;
+}
 #else
 int openAppend(const char* path, bool exclusive) {
     // 0600: the `key` field IS the mining secret for that find. Nothing but this process
     // (and root) has any business reading the sink.
-    const int flags = O_WRONLY | O_CREAT | O_APPEND | (exclusive ? O_EXCL : 0);
+    const int flags = O_RDWR | O_CREAT | O_APPEND | (exclusive ? O_EXCL : 0);
     int fd = -1;
     do {
         fd = ::open(path, flags, S_IRUSR | S_IWUSR);
@@ -356,10 +383,11 @@ int openAppend(const char* path, bool exclusive) {
     return fd;
 }
 int writeAll(int fd, const char* data, std::size_t size) {
-    // O_APPEND makes the seek-and-write atomic against other appenders, so records from
-    // concurrent callers cannot interleave. A short write is still possible on a signal or
-    // a near-full device; we loop, and a crash inside the loop leaves a torn line that
-    // importInto() counts as malformed and steps over.
+    // O_APPEND makes each write(2) an atomic seek-and-write, but NOT this loop: a short
+    // write (a signal, a near-full device) is finished by a second write(2), and another
+    // appender can land between the two. Callers therefore hold the append lock (and the
+    // flock) across the whole record. A crash inside the loop still leaves a torn line;
+    // importInto() counts it as malformed, preserves it, and steps over it.
     std::size_t offset = 0;
     while (offset < size) {
         const ssize_t n = ::write(fd, data + offset, size - offset);
@@ -385,27 +413,303 @@ int closeFd(int fd) {
     return ::close(fd);
 }
 
+bool tailLacksNewline(int fd) {
+    struct stat info {};
+    if (::fstat(fd, &info) != 0 || info.st_size <= 0) return false;
+    char last = '\n';
+    ssize_t n = -1;
+    do {
+        n = ::pread(fd, &last, 1, info.st_size - 1);
+    } while (n < 0 && errno == EINTR);
+    return n == 1 && last != '\n';
+}
+
+int lockExclusive(int fd) {
+    int rc = -1;
+    do {
+        rc = ::flock(fd, LOCK_EX);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+// Opens the sink for one record and takes an exclusive flock on it. The in-process append
+// lock already serialises this process; the flock extends that to a second miner process
+// writing the same sink. Because importInto() renames the sink away, a descriptor opened
+// just before the rename would write into a file the importer has already read — so after
+// the lock is granted, the descriptor is checked against what `path` names NOW, and
+// reopened if the file was claimed in the meantime. The importer takes the same flock on
+// the claimed file before reading it, which is what makes that check sufficient.
+//
+// `created` reports whether any attempt created the file (the caller then owes a
+// directory fsync). The lock is released by close().
+int openForRecord(const std::string& path, bool& created) {
+    created = false;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        // O_EXCL first so we learn whether we created the file. Falling back to a plain
+        // append-open covers both "it already existed" and any other error (which the
+        // second open reports).
+        int fd = openAppend(path.c_str(), /*exclusive=*/true);
+        if (fd >= 0) {
+            created = true;
+        } else {
+            fd = openAppend(path.c_str(), /*exclusive=*/false);
+        }
+        if (fd < 0) return -1;
+
+        // A filesystem without advisory locks: nothing more can be done across
+        // processes, and the in-process lock still holds. Write through this descriptor.
+        if (lockExclusive(fd) != 0) return fd;
+
+        struct stat byFd {};
+        struct stat byPath {};
+        if (::fstat(fd, &byFd) == 0 && ::stat(path.c_str(), &byPath) == 0 &&
+            byFd.st_dev == byPath.st_dev && byFd.st_ino == byPath.st_ino) {
+            return fd;
+        }
+        (void)closeFd(fd);  // claimed by an importer between open and lock: start over
+    }
+    return -1;
+}
+
 // fsync on the file alone does not make a NEWLY CREATED file's directory entry durable —
-// after a power loss the data blocks can exist with no name pointing at them. Only needed
-// the first time the sink is created; failures are non-fatal (the record itself is
-// already fsync'd, and a nameless-but-committed file is a strictly better outcome than a
-// dropped find).
-void syncParentDirectory(const std::string& filePath) {
-    std::error_code ec;
-    std::filesystem::path parent = std::filesystem::path(filePath).parent_path();
-    if (parent.empty()) parent = std::filesystem::path(".");
+// after a power loss the data blocks can exist with no name pointing at them, and the
+// whole sink is gone. Returns 0 only when the directory is known to be on stable storage.
+int syncDirectoryReal(const std::string& directory) {
     int dirFd = -1;
     do {
-        dirFd = ::open(parent.c_str(), O_RDONLY);
+        dirFd = ::open(directory.c_str(), O_RDONLY);
     } while (dirFd < 0 && errno == EINTR);
-    if (dirFd < 0) return;
-    (void)syncFd(dirFd);
+    if (dirFd < 0) return -1;
+    int rc = syncFd(dirFd);
+    // EINVAL / EBADF here mean "this filesystem cannot fsync a directory at all" (some
+    // network and FUSE mounts). That is not a failure this code can retry its way out of,
+    // and reporting it would turn every sink write on such a mount into a fatal error, so
+    // it is treated as nothing-to-do. Real I/O errors (EIO, ENOSPC, EROFS) are reported.
+    if (rc != 0 && (errno == EINVAL || errno == EBADF)) rc = 0;
     (void)::close(dirFd);
-    (void)ec;
+    return rc;
+}
+
+std::atomic<detail::DirectorySyncFn> gDirectorySync{&syncDirectoryReal};
+
+int syncDirectory(const std::string& directory) {
+    return gDirectorySync.load()(directory);
 }
 #endif
 
+std::string parentDirectory(const std::string& filePath) {
+    const std::filesystem::path parent = std::filesystem::path(filePath).parent_path();
+    return parent.empty() ? std::string(".") : parent.string();
+}
+
+// ---------------------------------------------------------------------------------------
+// Locks. Process-wide rather than per-sink: two FallbackSink objects (or a FallbackSink
+// and the static importInto) naming the same file must exclude each other, and there is
+// only ever one sink per process in practice.
+//
+//   appendLock — held for one whole record (open, write, fsync, close) and for the one
+//                rename by which an import claims the live sink. Never held across a
+//                journal write, so it is only ever held for a few milliseconds.
+//   importLock — held for a whole import pass, so two passes cannot work the same claimed
+//                file. append() never takes it.
+// ---------------------------------------------------------------------------------------
+std::mutex& appendLock() {
+    static std::mutex lock;
+    return lock;
+}
+std::mutex& importLock() {
+    static std::mutex lock;
+    return lock;
+}
+
+// ---------------------------------------------------------------------------------------
+// Import-side file naming.
+// ---------------------------------------------------------------------------------------
+
+const char kClaimedTag[]   = ".importing.";
+const char kArchivedTag[]  = ".imported.";
+const char kMalformedTag[] = ".malformed.";
+
+bool pathExists(const std::string& path) {
+    std::error_code ec;
+    return std::filesystem::exists(path, ec) && !ec;
+}
+
+std::string utcStamp() {
+    const std::time_t now =
+        std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm parts {};
+#ifdef _WIN32
+    if (::gmtime_s(&parts, &now) != 0) return "unknown";
+#else
+    if (::gmtime_r(&now, &parts) == nullptr) return "unknown";
+#endif
+    char text[32];
+    if (std::strftime(text, sizeof(text), "%Y%m%dT%H%M%SZ", &parts) == 0) return "unknown";
+    return text;
+}
+
+// `wanted` if nothing has that name yet, else wanted-1, wanted-2, ... Callers hold
+// importLock, so within this process the answer cannot be raced; an existing file is
+// never chosen, which is what guarantees an archive is never overwritten.
+std::string unusedPath(const std::string& wanted) {
+    if (!pathExists(wanted)) return wanted;
+    for (unsigned n = 1;; ++n) {
+        const std::string candidate = wanted + "-" + std::to_string(n);
+        if (!pathExists(candidate)) return candidate;
+    }
+}
+
+// Stamps of every "<path>.importing.<stamp>" file, oldest first. Errors (unreadable
+// directory) yield an empty list: the files are then simply not seen this pass.
+std::vector<std::string> claimedStamps(const std::string& path) {
+    std::vector<std::string> stamps;
+    const std::string prefix =
+        std::filesystem::path(path).filename().string() + kClaimedTag;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(parentDirectory(path), ec);
+    const std::filesystem::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
+            stamps.push_back(name.substr(prefix.size()));
+        }
+    }
+    std::sort(stamps.begin(), stamps.end());
+    return stamps;
+}
+
+// Writes the malformed lines of one claimed file to their own fsync'd 0600 file.
+bool writeMalformedSidecar(const std::string& sidecarPath,
+                           const std::vector<std::string>& lines) {
+    std::string body;
+    for (const std::string& line : lines) {
+        body += line;
+        body.push_back('\n');
+    }
+    const int fd = openAppend(sidecarPath.c_str(), /*exclusive=*/true);
+    if (fd < 0) return false;
+    bool ok = writeAll(fd, body.data(), body.size()) == 0;
+    if (ok) ok = syncFd(fd) == 0;
+    if (closeFd(fd) != 0) ok = false;
+    return ok;
+}
+
+// Imports one claimed file. Returns false only when the journal refused a record, which
+// tells the caller there is no point trying the remaining files in this pass.
+bool importClaimedFile(IFindJournal& journal, const std::string& path,
+                       const std::string& stamp, FallbackSink::ImportStats& stats) {
+    const std::string claimed = path + kClaimedTag + stamp;
+
+#ifndef _WIN32
+    // Wait out any appender in ANOTHER process that opened the sink before it was
+    // renamed and is still writing through that descriptor (see openForRecord). Held
+    // until the file has been read; failure to lock just means no such protection.
+    int lockFd = -1;
+    do {
+        lockFd = ::open(claimed.c_str(), O_RDONLY);
+    } while (lockFd < 0 && errno == EINTR);
+    if (lockFd >= 0) (void)lockExclusive(lockFd);
+#endif
+
+    bool journalOk = true;
+    bool complete = true;
+    std::vector<std::string> malformedLines;
+    {
+        std::ifstream in(claimed, std::ios::binary);
+        if (!in.is_open()) {
+            // Unreadable (permissions, or another process holding it on Windows). Leave
+            // it claimed; a later pass retries.
+            complete = false;
+        } else {
+            std::string line;
+            while (std::getline(in, line)) {
+                // A sink written on Windows (or hand-edited there) can carry CR before
+                // LF; strip it rather than fail an otherwise-good record on a
+                // line-ending detail.
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+                    line.pop_back();
+                }
+                // Blank lines are not damage — append() writes one to close off a torn
+                // tail. Ignore them silently.
+                if (line.find_first_not_of(" \t") == std::string::npos) continue;
+
+                std::map<std::string, std::string> fields;
+                FoundPayload payload;
+                if (!parseFlatObject(line, fields) || !payloadFromFields(fields, payload)) {
+                    ++stats.malformed;
+                    malformedLines.push_back(line);
+                    continue;
+                }
+
+                try {
+                    (void)journal.append(payload);
+                    ++stats.imported;
+                } catch (...) {
+                    // The journal is still broken. Stop here and leave the file claimed
+                    // for the next pass — every record already imported dedupes on its
+                    // UNIQUE key, so replay is free of side effects.
+                    journalOk = false;
+                    complete = false;
+                    break;
+                }
+            }
+            // getline stopping for any reason other than EOF (a read error mid-file)
+            // means we have not seen the whole file; keeping it is the safe choice.
+            if (journalOk && !in.eof()) complete = false;
+        }
+    }
+
+#ifndef _WIN32
+    if (lockFd >= 0) (void)::close(lockFd);
+#endif
+
+    if (!complete) {
+        stats.clean = false;
+        stats.pending = true;
+        return journalOk;
+    }
+
+    // Every parseable record is in the journal. Malformed lines are most likely finds
+    // that tore, so they are not a clean pass: copy them out where an operator will see
+    // them BEFORE the file moves to its archive name. If the copy fails they are still in
+    // the archive, which is never deleted.
+    if (!malformedLines.empty()) {
+        stats.clean = false;
+        const std::string sidecar = unusedPath(path + kMalformedTag + stamp);
+        if (writeMalformedSidecar(sidecar, malformedLines)) {
+            stats.malformed_files.push_back(sidecar);
+        }
+    }
+
+    const std::string archive = unusedPath(path + kArchivedTag + stamp);
+    std::error_code renameEc;
+    std::filesystem::rename(claimed, archive, renameEc);
+    if (renameEc) {
+        // Harmless for the records (they are journaled; a replay dedupes) but the file
+        // is still claimed, so say so.
+        stats.clean = false;
+        stats.pending = true;
+    } else {
+        ++stats.archived;
+    }
+    return true;
+}
+
 }  // namespace
+
+namespace detail {
+
+DirectorySyncFn setDirectorySyncForTesting(DirectorySyncFn fn) noexcept {
+#ifndef _WIN32
+    return gDirectorySync.exchange(fn != nullptr ? fn : &syncDirectoryReal);
+#else
+    (void)fn;
+    return nullptr;
+#endif
+}
+
+}  // namespace detail
 
 FallbackSink::FallbackSink(std::string path) noexcept : path_(std::move(path)) {
     // Intentionally empty: no open, no stat, no mkdir. See the header — this runs during
@@ -414,18 +718,20 @@ FallbackSink::FallbackSink(std::string path) noexcept : path_(std::move(path)) {
 
 bool FallbackSink::append(const FoundPayload& payload) noexcept {
     try {
-        const std::string line = serialize(payload);
+        std::string line = serialize(payload);
 
-        // O_EXCL first so we learn whether we created the file, which decides whether the
-        // parent directory also needs an fsync. Falling back to a plain append-open covers
-        // both "it already existed" and any other error (which the second open reports).
-        bool created = true;
-        int fd = openAppend(path_.c_str(), /*exclusive=*/true);
-        if (fd < 0) {
-            created = false;
-            fd = openAppend(path_.c_str(), /*exclusive=*/false);
-        }
+        // One record, start to finish, under the lock: see THREADING in the header.
+        std::lock_guard<std::mutex> lock(appendLock());
+
+        bool created = false;
+        const int fd = openForRecord(path_, created);
         if (fd < 0) return false;
+        if (created) directorySyncPending_ = true;
+
+        // A torn tail (a crash or a failed write part-way through an earlier record) has
+        // no newline. Appending straight after it would glue this record onto the damage
+        // and lose both; start a fresh line instead.
+        if (!created && tailLacksNewline(fd)) line.insert(line.begin(), '\n');
 
         bool ok = writeAll(fd, line.data(), line.size()) == 0;
         if (ok) ok = syncFd(fd) == 0;
@@ -436,9 +742,18 @@ bool FallbackSink::append(const FoundPayload& payload) noexcept {
         if (ok && closeResult != 0) ok = false;
 
 #ifndef _WIN32
-        if (ok && created) syncParentDirectory(path_);
+        // The caller is about to be told "captured". That is only true once the file's
+        // NAME is durable too, so a failed directory fsync fails the append, and stays
+        // owed: every later append retries it until it succeeds.
+        if (ok && directorySyncPending_) {
+            if (syncDirectory(parentDirectory(path_)) == 0) {
+                directorySyncPending_ = false;
+            } else {
+                ok = false;
+            }
+        }
 #else
-        (void)created;
+        directorySyncPending_ = false;  // no directory fsync on Windows
 #endif
         return ok;
     } catch (...) {
@@ -448,72 +763,154 @@ bool FallbackSink::append(const FoundPayload& payload) noexcept {
     }
 }
 
+std::string FallbackSink::describe(const ImportStats& stats) {
+    std::string text = "imported=" + std::to_string(stats.imported) +
+                       " | malformed=" + std::to_string(stats.malformed) +
+                       " | archived=" + std::to_string(stats.archived);
+    if (!stats.malformed_files.empty()) {
+        text += " | malformed lines kept in";
+        for (const std::string& file : stats.malformed_files) text += " " + file;
+    } else if (stats.malformed > 0) {
+        text += stats.pending ? " | malformed lines still in the sink"
+                              : " | malformed lines kept only in the .imported archive";
+    }
+    if (stats.pending) text += " | records still on disk, will retry";
+    return text;
+}
+
+bool FallbackSink::hasPending(const std::string& path) noexcept {
+    try {
+        return pathExists(path) || !claimedStamps(path).empty();
+    } catch (...) {
+        return true;  // cannot tell: let importInto() find out
+    }
+}
+
 FallbackSink::ImportStats FallbackSink::importInto(IFindJournal& journal,
                                                    const std::string& path) {
     ImportStats stats;
+    std::lock_guard<std::mutex> passLock(importLock());
 
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) {
-        return stats;  // {0, 0, false}: the normal case — SQLite never failed
+    // Files an earlier pass claimed but could not finish (journal still broken, crash).
+    std::vector<std::string> stamps = claimedStamps(path);
+
+    // Claim the live sink. This rename is the only step that excludes append(): once it
+    // is done, appenders create a fresh sink and nothing can reach the claimed file.
+    bool renamed = false;
+    {
+        std::lock_guard<std::mutex> lock(appendLock());
+        if (pathExists(path)) {
+            stats.file_present = true;
+            const std::string claimed = unusedPath(path + kClaimedTag + utcStamp());
+            std::error_code renameEc;
+            std::filesystem::rename(path, claimed, renameEc);
+            if (renameEc) {
+                // Cannot claim it (read-only directory, or held open on Windows). Leave
+                // it where it is rather than read a file appenders can still write to.
+                stats.clean = false;
+                stats.pending = true;
+            } else {
+                renamed = true;
+                stamps.push_back(claimed.substr(path.size() + sizeof(kClaimedTag) - 1));
+            }
+        }
     }
 
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        // The file exists but is unreadable (permissions, or another process holding it on
-        // Windows). Report it as present so the caller can surface "sink pending" rather
-        // than claiming a clean boot; do not rename, so the next boot retries.
-        stats.file_present = true;
-        return stats;
-    }
+    if (stamps.empty()) return stats;  // the normal case: SQLite never failed
     stats.file_present = true;
 
-    bool cleanPass = true;
-    std::string line;
-    while (std::getline(in, line)) {
-        // A sink written on Windows (or hand-edited there) can carry CR before LF; strip
-        // it rather than fail an otherwise-good record on a line-ending detail.
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
-            line.pop_back();
-        }
-        // Blank lines are not damage — they are what a truncated final write plus a later
-        // append can leave behind. Ignore them silently.
-        if (line.find_first_not_of(" \t") == std::string::npos) continue;
-
-        std::map<std::string, std::string> fields;
-        FoundPayload payload;
-        if (!parseFlatObject(line, fields) || !payloadFromFields(fields, payload)) {
-            ++stats.malformed;
-            continue;
-        }
-
-        try {
-            (void)journal.append(payload);
-            ++stats.imported;
-        } catch (...) {
-            // The journal is still broken. Stop here, leave the file untouched, and let
-            // the next boot retry the whole file — every record already imported in this
-            // pass dedupes on its UNIQUE key, so replay is free of side effects.
-            cleanPass = false;
+    for (std::size_t i = 0; i < stamps.size(); ++i) {
+        if (!importClaimedFile(journal, path, stamps[i], stats)) {
+            // Journal refused: the files not yet tried stay claimed for the next pass.
             break;
         }
     }
 
-    // getline stopping for any reason other than EOF (a read error mid-file) means we have
-    // not seen the whole sink; keeping the file is the safe choice.
-    if (!in.eof()) cleanPass = false;
-    in.close();
-
-    if (!cleanPass) return stats;
-
-    // Clean pass: archive the file so the evidence survives but the next boot starts from
-    // an empty sink. remove-then-rename because std::filesystem::rename over an existing
-    // target is POSIX-replaces / Win32-fails. Any failure here is harmless — the records
-    // are durable in the journal and a replay would dedupe.
-    const std::string archived = path + ".imported";
-    std::error_code removeEc, renameEc;
-    std::filesystem::remove(archived, removeEc);
-    std::filesystem::rename(path, archived, renameEc);
+#ifndef _WIN32
+    // Make the renames durable. Best effort: if one is lost in a power cut the file
+    // simply reappears under its previous name and is imported again, idempotently.
+    if (renamed || stats.archived > 0) (void)syncDirectory(parentDirectory(path));
+#else
+    (void)renamed;
+#endif
     return stats;
+}
+
+// ---------------------------------------------------------------------------------------
+// FallbackImporter
+// ---------------------------------------------------------------------------------------
+
+FallbackImporter::FallbackImporter(IFindJournal& journal, std::string path,
+                                   std::chrono::milliseconds interval,
+                                   Callback onPass) noexcept
+    : journal_(journal),
+      path_(std::move(path)),
+      interval_(interval.count() > 0 ? interval : std::chrono::milliseconds(1)),
+      onPass_(std::move(onPass)) {
+    try {
+        thread_ = std::thread([this] { threadLoop_(); });
+    } catch (...) {
+        // Out of threads. running() reports it; the startup drain still works.
+    }
+}
+
+FallbackImporter::~FallbackImporter() {
+    stop();
+}
+
+void FallbackImporter::notify() noexcept {
+    try {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            notified_ = true;
+        }
+        cv_.notify_all();
+    } catch (...) {
+        // A lost wake-up costs at most one interval.
+    }
+}
+
+void FallbackImporter::stop() noexcept {
+    try {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    } catch (...) {
+    }
+}
+
+void FallbackImporter::threadLoop_() noexcept {
+    // Consecutive passes that left records pending. Stretches the wait (to 8x at most) so
+    // a journal that stays broken for hours is not hammered — each attempt can sit in
+    // SQLite's busy handler while holding the journal's own lock.
+    unsigned stalledPasses = 0;
+    for (;;) {
+        try {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                const auto wait = interval_ * (1u << std::min(stalledPasses, 3u));
+                cv_.wait_for(lock, wait, [this] { return stop_ || notified_; });
+                if (stop_) return;
+                notified_ = false;
+            }
+
+            if (!FallbackSink::hasPending(path_)) {
+                stalledPasses = 0;
+                continue;
+            }
+            const FallbackSink::ImportStats stats = FallbackSink::importInto(journal_, path_);
+            stalledPasses = stats.pending ? stalledPasses + 1 : 0;
+            if (onPass_ && stats.file_present) onPass_(stats);
+        } catch (...) {
+            // bad_alloc, or a throwing callback. Never let it reach std::terminate; the
+            // files are untouched and the next pass retries.
+            ++stalledPasses;
+            // Check stop_ at the top of the next iteration as usual.
+        }
+    }
 }
 
 }  // namespace treeminer

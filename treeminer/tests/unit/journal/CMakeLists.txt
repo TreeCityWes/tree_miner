@@ -94,7 +94,19 @@ set(TREEMINER_FALLBACK_SINK_TEST_CASES
     malformed_lines_never_block_recovery
     missing_file_is_clean_noop
     append_survives_weird_content
+    malformed_line_survives_two_imports
+    archives_are_never_deleted
+    concurrent_appends_all_recovered
+    import_concurrent_with_appends_loses_nothing
+    journal_failure_keeps_records_pending
+    background_importer_recovers_without_restart
+    append_after_torn_tail_starts_new_line
 )
+# The parent-directory fsync only exists on POSIX, and so does its test.
+if(NOT WIN32)
+    list(APPEND TREEMINER_FALLBACK_SINK_TEST_CASES
+        directory_sync_failure_fails_append_and_is_retried)
+endif()
 foreach(case IN LISTS TREEMINER_FALLBACK_SINK_TEST_CASES)
     add_test(NAME journal.fallback_sink.${case}
              COMMAND treeminer_fallback_sink_tests ${case})

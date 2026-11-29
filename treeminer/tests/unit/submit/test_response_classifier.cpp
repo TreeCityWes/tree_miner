@@ -165,8 +165,8 @@ int main() {
         CHECK(c.next_status == FindStatus::Pending);
     }
 
-    // --- Row: any other 4xx / unrecognized body -> Quarantined ---
-    TEST_CASE("unknown responses quarantine, never drop");
+    // --- Row: unknown responses in the verifier's JSON envelope -> Quarantined ---
+    TEST_CASE("unknown application responses quarantine, never drop");
     {
         // Real validation 400s from gpage.py:391,395,399 ({"error": ...} schema).
         auto c = classify(400, R"({"error": "Invalid key format"})", FindKind::XEN11);
@@ -189,16 +189,103 @@ int main() {
         CHECK(c.next_status == FindStatus::Quarantined);
     }
     {
-        auto c = classify(403, "Forbidden", FindKind::XEN11);
+        // An unknown 4xx that IS in the application's envelope still quarantines
+        // (PLAN §8.2): the verifier said something about this find we do not understand.
+        auto c = classify(403, R"({"message": "account suspended"})", FindKind::XEN11);
         CHECK(c.next_status == FindStatus::Quarantined);
+    }
+    {
+        auto c = classify(422, R"({"error": "unprocessable"})", FindKind::XUNI);
+        CHECK(c.next_status == FindStatus::Quarantined);
+    }
+
+    // --- Row: anything the verifier's application did not write -> Pending (retry) ---
+    // Quarantined never releases, so a maintenance window or proxy incident must not be
+    // able to reach it: these used to quarantine (and destroy) every find submitted.
+    TEST_CASE("infrastructure responses stay pending, never quarantine");
+    {
+        auto c = classify(403, "Forbidden", FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
+        CHECK(c.reason.find("infrastructure") != std::string::npos);
     }
     {
         auto c = classify(404, "Not Found", FindKind::XEN11);
-        CHECK(c.next_status == FindStatus::Quarantined);
+        CHECK(c.next_status == FindStatus::Pending);
+    }
+    {
+        auto c = classify(405, "Method Not Allowed", FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
     }
     {
         auto c = classify(301, "Moved Permanently", FindKind::XEN11);
-        CHECK(c.next_status == FindStatus::Quarantined);
+        CHECK(c.next_status == FindStatus::Pending);
+    }
+    {
+        // A redirect is infrastructure whatever its body looks like.
+        auto c = classify(302, R"({"message": "moved"})", FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
+    }
+    {
+        // nginx's own 400 page.
+        auto c = classify(400,
+                          "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>"
+                          "<center><h1>400 Bad Request</h1></center><hr><center>nginx"
+                          "</center></body></html>",
+                          FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
+        CHECK(!c.needs_lookup_confirmation);
+    }
+    {
+        // WAF block page.
+        auto c = classify(403,
+                          "<!DOCTYPE html><html><head><title>Attention Required!</title>"
+                          "</head><body><h1>Sorry, you have been blocked</h1></body></html>",
+                          FindKind::XUNI);
+        CHECK(c.next_status == FindStatus::Pending);
+    }
+    {
+        // HTML 401 (proxy auth page): not the verifier, so neither quarantine nor a hold.
+        auto c = classify(401, "<html><body>401 Authorization Required</body></html>",
+                          FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
+    }
+    {
+        // Terminal states need the JSON envelope even when the marker text is present.
+        auto c = classify(401, "<html>Hash verification failed.</html>", FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
+    }
+    {
+        auto c = classify(401, "<html>XUNI found outside of time window</html>",
+                          FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
+    }
+    {
+        // A stray "m=<digit>" in a non-application page is not the difficulty rejection.
+        auto c = classify(401, "<html><a href=\"/login?item=3\">sign in</a></html>",
+                          FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
+        CHECK(!c.server_difficulty_hint.has_value());
+    }
+    {
+        // Captive portal: 200 to everything. Not the verifier's 200, so not "accepted".
+        auto c = classify(200, "<html><body>Please sign in to the network</body></html>",
+                          FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::Pending);
+        CHECK(!c.needs_lookup_confirmation);
+    }
+
+    // --- Row: 401 difficulty rejection whose number is not a usable difficulty ---
+    TEST_CASE("401 difficulty rejection with an implausible m= parks without a hint");
+    {
+        auto c = classify(401, R"({"message": "Hash does not contain 'm=0'."})", FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::ParkedDifficulty);
+        CHECK(!c.server_difficulty_hint.has_value());
+    }
+    {
+        auto c = classify(401, R"({"message": "Hash does not contain 'm=99999999999999'."})",
+                          FindKind::XEN11);
+        CHECK(c.next_status == FindStatus::ParkedDifficulty);
+        CHECK(!c.server_difficulty_hint.has_value());
     }
 
     // --- Structured parse before substring fallback ---
@@ -240,6 +327,43 @@ int main() {
         CHECK(!treeminer::parseDifficultyHint("no hint here").has_value());
         CHECK(!treeminer::parseDifficultyHint("m=99999999999999").has_value());  // > uint32
         CHECK_EQ(treeminer::parseDifficultyHint("memory m=x then m=42").value_or(0), 42u);
+        // Hints go through the same range check as every other difficulty source.
+        CHECK(!treeminer::parseDifficultyHint("m=0").has_value());
+        CHECK(!treeminer::parseDifficultyHint("m=7").has_value());
+        CHECK_EQ(treeminer::parseDifficultyHint("m=8").value_or(0), 8u);
+        CHECK(!treeminer::parseDifficultyHint("m=100000001").has_value());
+    }
+
+    TEST_CASE("parseServerDifficulty accepts only a whole in-range decimal integer");
+    {
+        using treeminer::parseServerDifficulty;
+        CHECK_EQ(parseServerDifficulty("100").value_or(0), 100u);
+        CHECK_EQ(parseServerDifficulty("104000").value_or(0), 104000u);
+        CHECK_EQ(parseServerDifficulty("8").value_or(0), treeminer::kMinServerDifficulty);
+        CHECK_EQ(parseServerDifficulty("100000000").value_or(0),
+                 treeminer::kMaxServerDifficulty);
+        // negative, zero, below the Argon2 minimum
+        CHECK(!parseServerDifficulty("-1").has_value());
+        CHECK(!parseServerDifficulty("0").has_value());
+        CHECK(!parseServerDifficulty("7").has_value());
+        // trailing / leading garbage, whitespace, sign, other notations
+        CHECK(!parseServerDifficulty("1024junk").has_value());
+        CHECK(!parseServerDifficulty("junk1024").has_value());
+        CHECK(!parseServerDifficulty(" 1024").has_value());
+        CHECK(!parseServerDifficulty("1024\n").has_value());
+        CHECK(!parseServerDifficulty("+1024").has_value());
+        CHECK(!parseServerDifficulty("1024.0").has_value());
+        CHECK(!parseServerDifficulty("1e5").has_value());
+        CHECK(!parseServerDifficulty("0x400").has_value());
+        CHECK(!parseServerDifficulty("").has_value());
+        CHECK(!parseServerDifficulty("null").has_value());
+        // oversized, including values that would overflow 32 and 64 bits
+        CHECK(!parseServerDifficulty("100000001").has_value());
+        CHECK(!parseServerDifficulty("4294967297").has_value());
+        CHECK(!parseServerDifficulty("99999999999999999999999999").has_value());
+        CHECK(treeminer::isValidServerDifficulty(8));
+        CHECK(!treeminer::isValidServerDifficulty(0));
+        CHECK(!treeminer::isValidServerDifficulty(4294967295ull));
     }
     {
         CHECK_EQ(treeminer::parseRetryAfterSeconds("120").value_or(-1), 120L);

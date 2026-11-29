@@ -161,6 +161,14 @@ Classification quarantined(std::string reason) {
     return c;
 }
 
+// A response the verifier's application did not write (proxy/WAF/maintenance page, stray
+// redirect). It says nothing about the find, so it is handled like a transport failure;
+// the body is still journaled verbatim by the caller.
+Classification infrastructure(int http_status) {
+    return pending("non-application response (http " + std::to_string(http_status) +
+                   "), treated as an infrastructure failure; will retry with backoff");
+}
+
 }  // namespace
 
 std::optional<std::string> extractJsonField(const std::string& body, const std::string& key) {
@@ -208,22 +216,51 @@ std::optional<std::string> extractJsonMessage(const std::string& body) {
     return extractJsonField(body, "error");
 }
 
-std::optional<std::uint32_t> parseDifficultyHint(const std::string& message) {
+std::optional<std::uint32_t> parseServerDifficulty(const std::string& text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    std::uint64_t value = 0;
+    for (char c : text) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) {
+            return std::nullopt;
+        }
+        value = value * 10 + static_cast<std::uint64_t>(c - '0');
+        if (value > kMaxServerDifficulty) {
+            return std::nullopt;  // also bounds the accumulator against overflow
+        }
+    }
+    if (!isValidServerDifficulty(value)) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
+namespace {
+
+// The digit run after the first "m=<digit>", unvalidated: lets classify() tell "this IS
+// the difficulty rejection" apart from "and its number is usable".
+std::optional<std::string> difficultyHintDigits(const std::string& message) {
     for (std::size_t pos = message.find("m="); pos != std::string::npos;
          pos = message.find("m=", pos + 1)) {
         std::size_t d = pos + 2;
         if (d >= message.size() || !std::isdigit(static_cast<unsigned char>(message[d]))) {
             continue;
         }
-        std::uint64_t value = 0;
+        const std::size_t start = d;
         while (d < message.size() && std::isdigit(static_cast<unsigned char>(message[d]))) {
-            value = value * 10 + static_cast<std::uint64_t>(message[d] - '0');
-            if (value > 0xFFFFFFFFull) {
-                return std::nullopt;  // absurd; treat as no hint
-            }
             ++d;
         }
-        return static_cast<std::uint32_t>(value);
+        return message.substr(start, d - start);
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<std::uint32_t> parseDifficultyHint(const std::string& message) {
+    if (auto digits = difficultyHintDigits(message)) {
+        return parseServerDifficulty(*digits);
     }
     return std::nullopt;
 }
@@ -266,10 +303,19 @@ Classification classify(int http_status, const std::string& body, FindKind kind,
                        "); will retry with backoff");
     }
 
-    // Structured parse first, raw-body substring fallback second.
-    const std::string message = extractJsonMessage(body).value_or(body);
+    // Structured parse first, raw-body substring fallback second. The fallback may only
+    // reach recoverable states: terminal ones require `from_app`, i.e. the verifier's own
+    // {"message": ...} / {"error": ...} envelope.
+    const std::optional<std::string> structured = extractJsonMessage(body);
+    const bool from_app = structured.has_value();
+    const std::string message = structured.value_or(body);
 
     if (http_status == 200) {
+        if (!from_app) {
+            // A captive portal answers 200 to everything; the verifier's 200 is always
+            // its JSON envelope (gpage.py:515).
+            return infrastructure(http_status);
+        }
         // gpage.py:492-494,515 — the server answers 200 even when its insert retries were
         // exhausted, so a 200 is only "accepted, unconfirmed" until /get_block agrees.
         Classification c;
@@ -305,6 +351,9 @@ Classification classify(int http_status, const std::string& body, FindKind kind,
             c.reason = "duplicate key (already exists); confirming via /get_block";
             return c;
         }
+        if (!from_app) {
+            return infrastructure(http_status);  // e.g. nginx/WAF "400 Bad Request" HTML
+        }
         // Validation 400s ({"error": ...}: invalid key/salt/missing fields) and anything
         // unknown: operator-visible, never auto-retried, never silently dropped.
         return quarantined("unrecognized 400: " + message);
@@ -312,7 +361,7 @@ Classification classify(int http_status, const std::string& body, FindKind kind,
 
     if (http_status == 401) {
         // gpage.py:519 — argon2.verify said no. Retrying cannot fix a bad payload.
-        if (contains(message, "Hash verification failed")) {
+        if (from_app && contains(message, "Hash verification failed")) {
             Classification c;
             c.next_status = FindStatus::PermanentlyInvalid;
             c.reason = "server rejected: hash verification failed";
@@ -328,6 +377,9 @@ Classification classify(int http_status, const std::string& body, FindKind kind,
                 c.reason = "XUNI outside server time window; parked for a later window";
                 return c;
             }
+            if (!from_app) {
+                return infrastructure(http_status);
+            }
             // docs/05 §2: a XEN11 submission can never receive this response. If it does,
             // the server has changed — quarantine and make it loud.
             return quarantined(
@@ -337,22 +389,42 @@ Classification classify(int http_status, const std::string& body, FindKind kind,
 
         // gpage.py:416 — "Hash does not contain 'm={N}'. ..." where N is the CURRENT
         // difficulty. Strictly-< check server-side, so this record is auto-valid again
-        // once difficulty falls to <= its m.
-        if (auto hint = parseDifficultyHint(message)) {
+        // once difficulty falls to <= its m. Outside the JSON envelope a bare "m=<digit>"
+        // is too weak a marker (any HTML page with "item=3" has one), so the raw-body
+        // fallback also needs the sentence itself.
+        const std::optional<std::string> digits =
+            (from_app || contains(message, "Hash does not contain"))
+                ? difficultyHintDigits(message)
+                : std::nullopt;
+        if (digits) {
             Classification c;
             c.next_status = FindStatus::ParkedDifficulty;
-            c.server_difficulty_hint = hint;
-            c.reason = "difficulty too low (server currently at m=" +
-                       std::to_string(*hint) + "); parked until difficulty falls";
+            c.server_difficulty_hint = parseServerDifficulty(*digits);
+            if (c.server_difficulty_hint) {
+                c.reason = "difficulty too low (server currently at m=" + *digits +
+                           "); parked until difficulty falls";
+            } else {
+                // Still the difficulty rejection, so still parked — but an out-of-range
+                // number is not an observation and must not reach the difficulty cache.
+                c.reason = "difficulty too low (server reported an implausible m=" +
+                           digits->substr(0, 20) + ", ignored); parked until difficulty falls";
+            }
             return c;
         }
 
+        if (!from_app) {
+            return infrastructure(http_status);
+        }
         return quarantined("unrecognized 401: " + message);
     }
 
-    // Any other status (3xx, other 4xx, unknown schema): quarantine, operator-visible.
-    return quarantined("unrecognized response (http " + std::to_string(http_status) +
-                       "): " + message);
+    // Unknown 4xx in the application's envelope: quarantine, operator-visible (PLAN §8.2).
+    if (from_app && http_status >= 400 && http_status < 500) {
+        return quarantined("unrecognized response (http " + std::to_string(http_status) +
+                           "): " + message);
+    }
+    // Everything else — 3xx, HTML/plain-text 4xx, unexpected 1xx/2xx — is infrastructure.
+    return infrastructure(http_status);
 }
 
 }  // namespace treeminer

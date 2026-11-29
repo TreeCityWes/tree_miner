@@ -37,6 +37,9 @@ public:
     // --- chaos controls ---
     void takeDown() { up_ = false; }
     void bringUp() { up_ = true; }
+    // A proxy/WAF in front of the verifier answers every route with its own HTML page.
+    void startMaintenance() { maintenance_ = true; }
+    void endMaintenance() { maintenance_ = false; }
     void setDifficulty(std::uint32_t d) { difficulty_ = d; }
     std::uint32_t difficultyValue() const { return difficulty_; }
     std::size_t storedCount() const { return stored_.size(); }
@@ -46,6 +49,9 @@ public:
         ++verify_requests_;
         if (!up_) {
             return down_();
+        }
+        if (maintenance_) {
+            return page_(403, "<html><body><h1>403 Forbidden</h1><p>Maintenance</p></body></html>");
         }
         // gpage.py:404,412 — strictly-less-than, so m == difficulty is accepted.
         if (payload.memory_cost < difficulty_) {
@@ -69,6 +75,9 @@ public:
         if (!up_) {
             return down_();
         }
+        if (maintenance_) {
+            return page_(404, "<html><body><h1>404 Not Found</h1></body></html>");
+        }
         TransportResult r;
         r.transport_ok = true;
         const bool found = stored_.count(key) != 0;
@@ -87,6 +96,9 @@ public:
         if (!up_) {
             return down_();
         }
+        if (maintenance_) {
+            return page_(200, "<html><body>We'll be right back.</body></html>");
+        }
         TransportResult r;
         r.transport_ok = true;
         r.http_status = 200;
@@ -102,7 +114,16 @@ private:
         return r;
     }
 
+    static TransportResult page_(int status, const char* html) {
+        TransportResult r;
+        r.transport_ok = true;
+        r.http_status = status;
+        r.body = html;
+        return r;
+    }
+
     bool up_ = true;
+    bool maintenance_ = false;
     std::uint32_t difficulty_;
     std::map<std::string, std::string> stored_;
     int verify_requests_ = 0;
@@ -353,6 +374,66 @@ int main() {
         std::remove(db.c_str());
         std::remove((db + "-wal").c_str());
         std::remove((db + "-shm").c_str());
+    }
+
+    // ---------------------------------------------------------------------------------
+    TEST_CASE("maintenance window: HTML error pages on every route lose no finds");
+    {
+        // The server stays reachable at the TCP level but a proxy answers /verify with an
+        // HTML 403, /get_block with an HTML 404 and /difficulty with an HTML 200. Before
+        // the fix every find submitted in the window was Quarantined (terminal) and the
+        // HTML /difficulty 200 kept re-arming the breaker for more.
+        constexpr std::uint32_t kMinedAt = 100000;
+        ScriptedServer server(kMinedAt);
+        TempJournal journal("maintenance");
+
+        SubmissionManager::Config cfg;
+        SubmissionManager mgr(journal.get(), server, cfg, clock, clock);
+
+        // One find lands and is confirmed before the window: the lookup path must not
+        // resubmit or otherwise disturb an already-acked row later.
+        journal.get().append(makeFind(
+            "dddd000000000000000000000000000000000000000000000000000000000001", kMinedAt));
+        pump(mgr, now_ms, 40);
+        CHECK_EQ(countsOf(journal.get()).acked_total, 1u);
+
+        server.startMaintenance();
+        for (int i = 2; i <= 6; ++i) {
+            journal.get().append(makeFind(
+                "dddd00000000000000000000000000000000000000000000000000000000000" +
+                    std::to_string(i),
+                kMinedAt));
+        }
+        const int requests_before = server.verifyRequests();
+        now_ms += 60 * 1000;
+        pump(mgr, now_ms, 4 * 60 * 60 * 4);  // a 4 h window at 250 ms steps
+
+        {
+            const auto c = countsOf(journal.get());
+            CHECK_EQ(c.quarantined, 0u);   // nothing destroyed
+            CHECK_EQ(c.pending, 5u);       // everything still queued
+            CHECK_EQ(c.dead_total, 0u);
+            CHECK_EQ(c.permanently_invalid, 0u);
+            CHECK_EQ(c.acked_total, 1u);
+        }
+        CHECK(mgr.breakerState() == CircuitBreaker::State::Open);
+        // The breaker opened after three unusable answers and the HTML /difficulty 200
+        // never re-armed it, so the window cost exactly three /verify requests.
+        CHECK_EQ(server.verifyRequests() - requests_before, 3);
+        // The HTML /difficulty page was never taken for an observation.
+        CHECK_EQ(mgr.lastObservedDifficulty().value_or(0), 0u);
+
+        server.endMaintenance();
+        now_ms += 5 * 60 * 1000;
+        pump(mgr, now_ms, 1200);
+
+        {
+            const auto c = countsOf(journal.get());
+            CHECK_EQ(c.acked_total, 6u);
+            CHECK_EQ(c.pending, 0u);
+            CHECK_EQ(c.quarantined, 0u);
+        }
+        CHECK_EQ(server.storedCount(), 6u);
     }
 
     return testfw::summary("chaos_difficulty_outage");

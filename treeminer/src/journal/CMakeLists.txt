@@ -43,4 +43,7 @@ target_include_directories(treeminer_journal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/
 
 target_compile_features(treeminer_journal PUBLIC cxx_std_17)
 
-target_link_libraries(treeminer_journal PUBLIC ${TREEMINER_SQLITE3_TARGET})
+# FallbackImporter (FallbackSink.cpp) owns a std::thread.
+find_package(Threads REQUIRED)
+
+target_link_libraries(treeminer_journal PUBLIC ${TREEMINER_SQLITE3_TARGET} Threads::Threads)

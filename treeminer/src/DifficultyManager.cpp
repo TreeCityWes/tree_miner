@@ -11,6 +11,7 @@
 #include "Logger.h"
 #include "MiningCommon.h"
 #include "ConsoleLog.h"
+#include "submit/ResponseClassifier.h"
 
 std::function<void(std::uint32_t)> globalDifficultyObserver;
 
@@ -50,7 +51,7 @@ int loadCachedDifficulty()
     {
         return 0;
     }
-    if (value < 1 || value > 100000000)
+    if (value < 0 || !treeminer::isValidServerDifficulty(static_cast<std::uint64_t>(value)))
     {
         return 0;
     }
@@ -87,7 +88,15 @@ void updateDifficulty()
     try
     {
         std::string difficultyStr = getDifficulty();
-        int newDifficulty = std::stoi(difficultyStr);
+        // Same validator as every other difficulty source. A rejected value takes the
+        // failure path below: last valid value kept, logged once per failure streak.
+        const std::optional<std::uint32_t> parsed = treeminer::parseServerDifficulty(difficultyStr);
+        if (!parsed)
+        {
+            throw std::runtime_error("invalid difficulty value from server: '" +
+                                     difficultyStr.substr(0, 32) + "'");
+        }
+        const int newDifficulty = static_cast<int>(*parsed);
 
         {
             std::lock_guard<std::mutex> lock(mtx);

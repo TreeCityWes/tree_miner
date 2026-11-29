@@ -101,6 +101,21 @@ NVIDIA build still preprocesses to the upstream kernel (see the ROCm entry below
   clean pass, left in place for retry otherwise). Honest limit, stated in the header: the
   sink shares the disk with SQLite, so total-disk death still loses the find — both failures
   together now log at the loudest severity. 5-case unit suite drives the real FindJournal.
+- **Fallback sink — find-loss fixes** (`src/journal/FallbackSink.*`, `main.cpp`,
+  `tests/unit/journal/FallbackSinkTests.cpp`), superseding the import/archive details above:
+  (1) the sink is no longer drained only at boot — a `FallbackImporter` thread re-imports it
+  every 30 s while anything is on disk (backing off to 4 min while the journal keeps
+  refusing) and immediately after any successful journal write, so a find captured during
+  an SQLite outage is submitted while its difficulty is still current instead of weeks
+  later at the next restart; (2) whole-record appends are serialised (process-wide lock plus
+  `flock`), a torn tail no longer swallows the next record, and an import first renames the
+  sink to `<sink>.importing.<stamp>` so a record appended during an import can never land in
+  a file that is about to be archived; (3) archives are never deleted or overwritten — each
+  pass archives to `<sink>.imported.<UTC stamp>` — and malformed lines are copied to
+  `<sink>.malformed.<stamp>`, reported at error level, and make the pass not clean;
+  (4) `append()` fails if the parent-directory fsync of a newly created sink fails (retried
+  on every later append), so "captured" means durable. Suite is now 13 cases (12 on Windows).
+  Not ported to `rust/` yet.
 - **Configurable journal path** (`main.cpp`): PLAN §5's `journal_path` config key implemented —
   `journal_path` in `config.txt` or `--journalPath` on the command line; default unchanged
   (`treeminer-journal.db`, CWD-relative) for drop-in compatibility. Startup now logs the
