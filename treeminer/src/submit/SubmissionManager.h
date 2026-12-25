@@ -27,7 +27,8 @@
 // suppress resubmission of real finds. gpage.py:331-364 returns the stored row
 // (block_id/hash_to_verify/key/account/created_at) on 200, so we require a JSON body
 // whose "key" is byte-equal to the record's key AND whose hash_to_verify is present and
-// byte-equal to the record's immutable hash. See confirmationMatches() below for the
+// byte-equal to the record's immutable hash. If present the account must also match
+// the original payee, ignoring ASCII case. See confirmationMatches() below for the
 // per-failure semantics; no malformed 200 is ever an ack, and none ever demotes the
 // record to Pending either (the server may genuinely hold the row; only a real 404
 // proves absence).
@@ -130,9 +131,10 @@ public:
     // drain budget against a server that may genuinely hold the row).
     enum class ConfirmBodyCheck {
         Confirmed,     // JSON object; "key" and "hash_to_verify" both present and byte-equal
-        Malformed,     // not a JSON object, or no scalar "key" / "hash_to_verify" field —
+        Malformed,     // not a JSON object, or no string "key" / "hash_to_verify" field —
                        // an untrusted 200 (a key-only echo proves nothing)
         KeyMismatch,   // describes some OTHER row: not a confirmation of ours
+        AccountMismatch, // the stored recipient differs from the immutable payee
         HashMismatch,  // our key but a different stored hash — serious, logged at Error
     };
 
@@ -281,6 +283,10 @@ private:
     NetworkStateCallback network_state_cb_;
     FatalCallback fatal_cb_;                 // guarded by state_mutex_
     std::atomic<bool> fatal_{false};         // latched by the first caught exception
+    // Serialize observations across the poller and submission worker without holding
+    // state_mutex_ during journal I/O. Only clear the retry latch after a successful update.
+    std::mutex observation_mutex_;
+    bool unpark_pending_ = false;  // guarded by observation_mutex_
     std::optional<std::uint32_t> last_difficulty_;
     DifficultyTrend trend_ = DifficultyTrend::Unknown;
     std::optional<std::int64_t> server_offset_ms_;

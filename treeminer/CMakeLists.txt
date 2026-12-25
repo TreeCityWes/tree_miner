@@ -141,7 +141,9 @@ endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-set(CMAKE_BUILD_TYPE Release)
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
@@ -325,24 +327,23 @@ if(XENBLOCKS_BUILD_MINER)
 endif()
 
 # TreeMiner components: durable journal + submission stack (contract in src/treeminer/).
-if(XENBLOCKS_BUILD_MINER)
-    set(TREEMINER_SUBMIT_WITH_HTTP ON CACHE BOOL "" FORCE)
+if(XENBLOCKS_BUILD_MINER OR TREEMINER_BUILD_TESTS)
+    # CPU tests use the real libraries with a scripted transport. Only the miner needs cpr.
+    set(TREEMINER_SUBMIT_WITH_HTTP ${XENBLOCKS_BUILD_MINER})
     add_subdirectory(src/journal)
     add_subdirectory(src/submit)
 endif()
 if(TREEMINER_BUILD_TESTS)
     enable_testing()
+    add_executable(treeminer_config_save_tests tests/unit/test_config_save.cpp src/ConfigManager.cpp)
+    add_test(NAME config.save COMMAND treeminer_config_save_tests)
     add_subdirectory(tests/unit/mining_common)
     add_subdirectory(tests/unit/cpu)
     add_subdirectory(tests/unit/hashapi)
     add_subdirectory(tests/unit/journal)
     add_subdirectory(tests/unit/submit)
     add_subdirectory(tests/unit/platform)
-    # Chaos gates (PLAN §6): needs both the journal and the submit library, so it is only
-    # buildable where the journal target exists.
-    if(TARGET treeminer_journal)
-        add_subdirectory(tests/chaos)
-    endif()
+    add_subdirectory(tests/chaos)
 endif()
 
 set(SOURCE_FILES

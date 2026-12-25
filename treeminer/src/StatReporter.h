@@ -5,11 +5,12 @@
 #include <utility>
 #include <nlohmann/json.hpp>
 #include "MiningCommon.h"
+#include "treeminer/IFindJournal.h"
 
-nlohmann::json vectorToJson(const std::string& machineId,
-                            const std::string& accountAddress,
-                            const std::vector<std::pair<int, gpuInfo>>& data);
-void uploadGpuInfos();
+treeminer::IFindJournal::Counts refreshJournalCounts(treeminer::IFindJournal& journal);
+std::size_t queuedFindCount();
+nlohmann::json miningReadinessJson(const MiningHealth& health);
+
 std::string getGpuStatsJson();
 nlohmann::json getMinerDashboardData();
 nlohmann::json getStatData();

@@ -1,0 +1,9 @@
+[Unit]
+Description=Snapshot TreeMiner journal and verify isolated restore
+[Service]
+Type=oneshot
+UMask=0077
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=10min
+ExecStart=/usr/bin/python3 -B %h/tree_miner/treeminer/scripts/backup_journal.py %h/tree_miner/runtime-live/treeminer-journal.db %h/maintenance/journal-snapshots --keep 7

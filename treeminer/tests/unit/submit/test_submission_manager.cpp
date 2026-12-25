@@ -671,6 +671,40 @@ int main() {
         CHECK_EQ(j.unpark_difficulty_calls[1], 100000u);
     }
 
+    TEST_CASE("failed difficulty unpark retries at the same floor until successful");
+    {
+        struct FailOnceJournal : FakeJournal {
+            bool fail = false;
+            std::size_t unparkForDifficulty(std::uint32_t floor) override {
+                if (fail) {
+                    fail = false;
+                    throw treeminer::JournalError("simulated unpark failure");
+                }
+                return FakeJournal::unparkForDifficulty(floor);
+            }
+        } j;
+        FakeTransport t;
+        Clocks clk;
+        SubmissionManager m(j, t, testConfig(), [&] { return clk.mono; },
+                            [&] { return clk.wall; });
+        m.observeDifficulty(104000);
+        const auto id = j.append(payload("abcd", FindKind::XEN11, 100000));
+        j.find_(id)->status = FindStatus::ParkedDifficulty;
+        j.fail = true;
+        bool failed = false;
+        try {
+            m.observeDifficulty(100000);
+        } catch (const treeminer::JournalError&) {
+            failed = true;
+        }
+        CHECK(failed);
+        CHECK(j.record(id).status == FindStatus::ParkedDifficulty);
+        m.observeDifficulty(100000);
+        CHECK(j.record(id).status == FindStatus::Pending);
+        m.observeDifficulty(100000);
+        CHECK_EQ(j.unpark_difficulty_calls.size(), static_cast<std::size_t>(2));
+    }
+
     // --- confirmation-retry drain (contract v1.1: fetchAwaitingConfirmation) ---
     TEST_CASE("confirmation retry succeeds -> Acked");
     {
@@ -845,6 +879,31 @@ int main() {
     // =============================================================================
     // Finding 4 — a confirmation 200 is only an ack when its body proves our row.
     // =============================================================================
+
+    TEST_CASE("confirmation requires one complete JSON row and checks any supplied account");
+    {
+        using Check = SubmissionManager::ConfirmBodyCheck;
+        treeminer::FindRecord rec;
+        rec.payload = payload("aabb", FindKind::XEN11, 100000);
+        rec.payload.account = "0x" + std::string(40, 'A');
+        auto row = rec.payload;
+        row.account = "0x" + std::string(40, 'a');
+        CHECK(SubmissionManager::confirmationMatches(rec, blockRow(row)) == Check::Confirmed);
+        row.account.back() = 'b';
+        CHECK(SubmissionManager::confirmationMatches(rec, blockRow(row)) == Check::AccountMismatch);
+
+        const std::string base = R"({"key":"aabb","hash_to_verify":")" +
+                                 rec.payload.hash_to_verify + R"(")";
+        CHECK(SubmissionManager::confirmationMatches(rec, base + "}") == Check::Confirmed);
+        CHECK(SubmissionManager::confirmationMatches(rec, base) == Check::Malformed);
+        CHECK(SubmissionManager::confirmationMatches(rec, base + "}junk") == Check::Malformed);
+        CHECK(SubmissionManager::confirmationMatches(rec, base + "}" + '\0' + "junk") ==
+              Check::Malformed);
+        CHECK(SubmissionManager::confirmationMatches(rec, base + R"(,"account":null})") ==
+              Check::Malformed);
+        CHECK(SubmissionManager::confirmationMatches(rec, base + R"(,"k\u0065y":"aabb"})") ==
+              Check::Malformed);
+    }
 
     TEST_CASE("confirmationMatches validates key and hash byte-for-byte");
     {

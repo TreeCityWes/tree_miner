@@ -222,7 +222,7 @@ inline constexpr std::string_view kPage = R"HTML(<!doctype html>
     </div>
   </header>
   <main class="shell">
-    <div id="outage" class="alert"><span><strong>UPSTREAM OFFLINE</strong> // Mining continues. <span id="outage-copy">Finds are held locally.</span></span><span id="outage-queue">0 secured</span></div>
+    <div id="outage" class="alert"><span><strong id="outage-title">UPSTREAM OFFLINE</strong> // <span id="outage-copy">Checking delivery status.</span></span><span id="outage-queue">0 queued</span></div>
     <section class="hero">
       <div>
         <div class="eyebrow"><span class="index">[01]</span> :: ACTIVE_RIG</div>
@@ -285,7 +285,7 @@ inline constexpr std::string_view kPage = R"HTML(<!doctype html>
 
     <section class="section">
       <div class="section-head">
-        <div><div class="eyebrow"><span class="index">[03]</span> :: RIG_PROFILE</div><h2>Runtime profile</h2><p>Shareable operational snapshot; no secrets included</p></div>
+        <div><div class="eyebrow"><span class="index">[03]</span> :: RIG_PROFILE</div><h2>Runtime profile</h2><p>Export omits wallet, rig identity and console URLs</p></div>
         <div class="actions"><button id="export" class="command" type="button">Export snapshot</button></div>
       </div>
       <div class="grid profile">
@@ -374,6 +374,16 @@ inline constexpr std::string_view kPage = R"HTML(<!doctype html>
       window.addEventListener('resize', drawSpark);
     })();
 
+    function operatorAlert(engine, delivery) {
+      if (engine.fatal_durability_failure) return ['JOURNAL FAILURE', 'Check storage and miner logs immediately.'];
+      if (engine.running === false) return ['MINER STOPPED', 'Check the miner service.'];
+      if (engine.ready === false) return ['MINER NOT READY', `${engine.missing_streams} missing, ${engine.stale_streams} stale, ${engine.stalled_streams} stalled streams.`];
+      if (delivery.network !== 'online') return ['UPSTREAM OFFLINE', delivery.network === 'probing' ? 'Testing the upstream connection.' : 'Delivery interrupted. Check the queue.'];
+      return ['', ''];
+    }
+    function exportSnapshot({engine, finds, delivery, gpus}) {
+      return JSON.stringify({engine, finds, delivery, gpus}, null, 2);
+    }
     function render(data) {
       snapshot = data;
       const { identity, engine, finds, delivery, gpus } = data;
@@ -402,10 +412,11 @@ inline constexpr std::string_view kPage = R"HTML(<!doctype html>
       text('profile-console', consoleUrl || '--');
       text('network-label', `network ${delivery.network}`);
       $('network-dot').className = `dot ${delivery.network}`;
-      const offline = delivery.network !== 'online';
-      $('outage').classList.toggle('show', offline);
-      text('outage-copy', delivery.network === 'probing' ? 'Testing the upstream connection; finds remain local.' : 'Mining continues; finds remain local until delivery resumes.');
-      text('outage-queue', `${compact(delivery.queued_total)} secured`);
+      const [title, message] = operatorAlert(engine, delivery);
+      $('outage').classList.toggle('show', !!title);
+      text('outage-title', title);
+      text('outage-copy', message);
+      text('outage-queue', `${compact(delivery.queued_total)} queued`);
       $('gpu-rows').innerHTML = gpus.length ? gpus.map((gpu) => `<tr><td class="primary">#${gpu.index} ${escapeHtml(gpu.name || '')}</td><td>${gpu.stream + 1}</td><td>${Number(gpu.memory_used_percent || 0).toFixed(1)}%</td><td class="signal">${kh(gpu.hashrate)} kH/s</td><td>${compact(gpu.hash_count)}</td></tr>`).join('') : '<tr><td colspan="5">No active GPU streams</td></tr>';
       const newFinds = prevFinds ? Math.max(0, Number(finds.xnm || 0) - prevFinds.xnm) + Math.max(0, Number(finds.xuni || 0) - prevFinds.xuni) : 0;
       prevFinds = { xnm: Number(finds.xnm || 0), xuni: Number(finds.xuni || 0) };
@@ -428,9 +439,9 @@ inline constexpr std::string_view kPage = R"HTML(<!doctype html>
     }
     $('export').addEventListener('click', () => {
       if (!snapshot) return;
-      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+      const blob = new Blob([exportSnapshot(snapshot)], { type: 'application/json' });
       const url = URL.createObjectURL(blob), link = document.createElement('a');
-      link.href = url; link.download = `treeminer-${snapshot.identity.machine_id}-snapshot.json`; link.click();
+      link.href = url; link.download = 'treeminer-snapshot.json'; link.click();
       URL.revokeObjectURL(url);
     });
     const swatches = document.querySelectorAll('.swatch');

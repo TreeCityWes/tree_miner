@@ -8,7 +8,7 @@ def test_local_dashboard_is_read_only_and_has_an_explicit_bind():
     server = (ROOT / "src" / "LocalServer.cpp").read_text()
 
     assert "s_app.bindaddr(bind_address)" in server
-    assert 'std::string dashboardBind = "0.0.0.0"' in (ROOT / "src" / "main.cpp").read_text()
+    assert 'std::string dashboardBind = "127.0.0.1"' in (ROOT / "src" / "main.cpp").read_text()
     assert 'CROW_ROUTE(s_app, "/")' in server
     assert 'CROW_ROUTE(s_app, "/api/rig")' in server
     assert 'CROW_ROUTE(s_app, "/assets/hashfield.webp")' in server
@@ -51,7 +51,9 @@ def test_dashboard_exposes_operator_language_and_live_fields():
     reporter = (ROOT / "src" / "StatReporter.cpp").read_text()
 
     assert "UPSTREAM OFFLINE" in page
-    assert "Mining continues" in page
+    assert "Mining continues" not in page
+    assert "exportSnapshot(snapshot)" in page
+    assert "snapshot.identity" not in page
     assert "Q_XNM" in page and "Q_XUNI" in page
     assert "Combined throughput" in page
     assert "Export snapshot" in page
@@ -75,3 +77,26 @@ def test_terminal_presentation_mode_is_explicit_and_animated():
     assert "Q_XNM" in terminal and "Q_XUNI" in terminal
     assert "\\033[?1049h" in terminal
     assert "\\033[?1049l" in terminal
+
+def test_readiness_and_statistics_defaults():
+    main = (ROOT / "src" / "main.cpp").read_text()
+    assert 'vm.count("upload-stats") && !vm.count("donotupload")' in main
+    assert 'if (uploadStats)' in main
+    assert 'CROW_ROUTE(s_app, "/readyz")' in (ROOT / "src" / "LocalServer.cpp").read_text()
+
+
+def test_console_alerts_and_export():
+    import subprocess
+    page = (ROOT / "src" / "DashboardPage.h").read_text()
+    helpers = page[page.index("function operatorAlert"):page.index("function render(data)")]
+    subprocess.run(["node", "-"], check=True, text=True, input=helpers + """
+        const assert = require('assert');
+        const online = {network: 'online'}, offline = {network: 'offline'};
+        assert.equal(operatorAlert({ready:true}, online)[0], '');
+        assert.equal(operatorAlert({}, offline)[0], 'UPSTREAM OFFLINE');
+        assert.equal(operatorAlert({ready:false}, online)[0], 'MINER NOT READY');
+        assert.equal(operatorAlert({running:false}, offline)[0], 'MINER STOPPED');
+        assert.equal(operatorAlert({fatal_durability_failure:true,running:false}, offline)[0], 'JOURNAL FAILURE');
+        const data = {identity:{address:'private'},console:{open:'private'},engine:{ready:true},gpus:[]};
+        assert.deepStrictEqual(JSON.parse(exportSnapshot(data)), {engine:{ready:true},gpus:[]});
+    """)

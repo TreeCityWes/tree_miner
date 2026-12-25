@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased · Miner reliability
+
+- Report local mining readiness at `/readyz` and distinguish upstream outages,
+  missing GPU samples, stalls and journal failures. Keep `/healthz` for liveness.
+- Report journal-confirmed totals, retry interrupted difficulty recovery, and
+  reject ambiguous confirmations or mismatched recipients when supplied.
+- Preserve unrelated configuration settings on save. Omit rig identity and
+  console addresses from exported snapshots.
+- **Upgrade note** — the embedded console now defaults to loopback. Set an
+  explicit trusted bind address for remote monitoring. Statistics uploads
+  require `--upload-stats`. Review existing launch flags before restarting.
+- Add verified SQLite backups and a CPU-only regression workflow.
+
 ## 1.4.1 — 2026-09-04
 
 - Add Linux CPU-utilization sampling to the Hash API benchmark harness using

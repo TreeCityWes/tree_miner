@@ -13,70 +13,41 @@
 
 extern std::string globalCustomName;
 
-nlohmann::json vectorToJson(const std::string& machineId,
-                            const std::string& accountAddress,
-                            const std::vector<std::pair<int, gpuInfo>>& data)
-{
-    nlohmann::json j;
-    nlohmann::json gpuArray = nlohmann::json::array();
-
-    for (const auto &item : data)
-    {
-        nlohmann::json jItem;
-        std::ostringstream os;
-
-        jItem["index"] = item.first;
-        jItem["name"] = item.second.name;
-        jItem["memory"] = item.second.memory;
-
-        os << std::fixed << std::setprecision(2) << item.second.usingMemory * 100;
-        jItem["usingMemory"] = os.str();
-        jItem["temperature"] = item.second.temperature;
-
-        os.str("");
-        os.clear();
-        os << std::fixed << std::setprecision(2) << item.second.hashrate;
-        jItem["hashrate"] = os.str();
-        jItem["power"] = item.second.power;
-        jItem["hashCount"] = item.second.hashCount;
-        gpuArray.push_back(jItem);
-    }
-
-    j["machineId"] = machineId;
-    j["accountAddress"] = accountAddress;
-    j["gpuInfos"] = gpuArray;
-
-    return j;
+namespace {
+// Serialize refreshes so a slower reader cannot overwrite a newer snapshot.
+// The hot dashboard and terminal paths never wait for SQLite.
+std::mutex journalRefreshMutex, journalSnapshotMutex;
+treeminer::IFindJournal::Counts journalSnapshot;
+treeminer::IFindJournal::Counts cachedJournalCounts() {
+    std::lock_guard<std::mutex> guard(journalSnapshotMutex);
+    return journalSnapshot;
+}
 }
 
-void uploadGpuInfos()
-{
-    while (running)
-    {
-        auto now = std::chrono::steady_clock::now();
-        std::map<int, std::pair<gpuInfo, std::chrono::steady_clock::time_point>> gpuinfos;
-        {
-            std::lock_guard<std::mutex> lock(globalGpuInfosMutex);
-            gpuinfos = globalGpuInfos;
-        }
-        std::vector<std::pair<int, gpuInfo>> gpuInfos;
-        for (const auto &kv : gpuinfos)
-        {
-            auto duration = std::chrono::duration_cast<std::chrono::minutes>(now - kv.second.second);
-            if (duration.count() <= 2)
-            {
-                gpuInfos.push_back({kv.first, kv.second.first});
-            }
-        }
-        if (gpuInfos.size() == 0)
-        {
-            std::this_thread::sleep_for(std::chrono::minutes(5));
-            continue;
-        }
-        std::string infoJson = vectorToJson(
-            machineId, miningIdentitySnapshot()->userAddress, gpuInfos).dump(-1);
-        std::this_thread::sleep_for(std::chrono::minutes(5));
-    }
+treeminer::IFindJournal::Counts refreshJournalCounts(treeminer::IFindJournal& journal) {
+    std::lock_guard<std::mutex> refresh(journalRefreshMutex);
+    const auto counts = journal.counts();
+    std::lock_guard<std::mutex> publish(journalSnapshotMutex);
+    journalSnapshot = counts;
+    return counts;
+}
+
+std::size_t queuedFindCount() {
+    const auto counts = cachedJournalCounts();
+    return counts.queued_xen11 + counts.queued_xuni;
+}
+
+nlohmann::json miningReadinessJson(const MiningHealth& health) {
+    return {
+        {"ready", health.ready()},
+        {"running", health.running},
+        {"fatal_durability_failure", health.fatal},
+        {"expected_streams", health.expected},
+        {"cuda_streams", health.fresh.size()},
+        {"missing_streams", health.missing},
+        {"stale_streams", health.stale},
+        {"stalled_streams", health.stalled}
+    };
 }
 
 std::string getGpuStatsJson() {
@@ -85,26 +56,12 @@ std::string getGpuStatsJson() {
     nlohmann::json gpuArray = nlohmann::json::array();
     float totalHashrate = 0.0;
 
-    // Copy the tiny per-GPU snapshot under the mining-side mutex, then release it before
-    // JSON formatting and durable-submission statistics. Web polling must never hold this
-    // lock while the batch callback is trying to publish fresh hashrate.
-    decltype(globalGpuInfos) gpuInfos;
-    {
-        std::lock_guard<std::mutex> guard(globalGpuInfosMutex);
-        gpuInfos = globalGpuInfos;
-    }
-
+    const auto health = miningHealth(std::chrono::steady_clock::now());
+    result["readiness"] = miningReadinessJson(health);
     auto now = std::chrono::system_clock::now();
     auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();
-
-    // A stream that stopped reporting keeps its last (average) rate in the map forever;
-    // counting it would hide exactly the failure this endpoint exists to show.
-    const auto nowSteady = std::chrono::steady_clock::now();
     float recentHashrate = 0.0;
-    for (const auto& gpuInfoPair : gpuInfos) {
-        if (nowSteady - gpuInfoPair.second.second > std::chrono::minutes(2)) {
-            continue;
-        }
+    for (const auto& gpuInfoPair : health.fresh) {
         const auto& gpuInfo = gpuInfoPair.second.first;
         nlohmann::json gpuJson;
         gpuJson["index"] = gpuInfo.index;
@@ -123,8 +80,9 @@ std::string getGpuStatsJson() {
     result["recentHashrate"] = recentHashrate;
     result["gpus"] = gpuArray;
     result["uptime"] = uptime;
-    result["acceptedBlocks"] = globalNormalBlockCount.load() + globalSuperBlockCount.load();
-    result["rejectedBlocks"] = globalFailedBlockCount.load();
+    const auto counts = cachedJournalCounts();
+    result["acceptedBlocks"] = counts.acked_total;
+    result["rejectedBlocks"] = counts.permanently_invalid;
 
     // --- TreeMiner submission layer (PLAN §11.2) ---
     // Raw hashrate alone flatters a miner that is losing or parking its finds. Accepted-yield
@@ -149,6 +107,9 @@ std::string getGpuStatsJson() {
         journal["acceptedUnconfirmed"] = tm.accepted_unconfirmed;
         journal["permanentlyInvalid"] = tm.permanently_invalid;
         result["journal"] = journal;
+        // Match this exact journal read, including after recovery of a previous run.
+        result["acceptedBlocks"] = tm.acked_total;
+        result["rejectedBlocks"] = tm.permanently_invalid;
 
         result["rawHashrate"] = recentHashrate;
         // Resolved = reached a terminal state. In-flight finds are excluded rather than
@@ -198,31 +159,25 @@ nlohmann::json getMinerDashboardData() {
     double gpuAverageHashrate = 0.0;  // since start
     std::set<int> devices;
 
-    const auto nowSteady = std::chrono::steady_clock::now();
-    {
-        std::lock_guard<std::mutex> guard(globalGpuInfosMutex);
-        for (const auto& entry : globalGpuInfos) {
-            if (nowSteady - entry.second.second > std::chrono::minutes(2)) {
-                continue;
-            }
-            const auto& info = entry.second.first;
-            nlohmann::json gpu;
-            gpu["index"] = info.index;
-            gpu["stream"] = info.streamIndex;
-            gpu["name"] = info.name;
-            gpu["memory_gib"] = info.memory;
-            gpu["memory_used_percent"] = info.usingMemory * 100.0;
-            // `hashrate` is the recent rate so every reader of this field (the console, the
-            // LED panel) sees a drop within a minute; the since-start figure moves to
-            // `average_hashrate`.
-            gpu["hashrate"] = info.recentHashrate;
-            gpu["average_hashrate"] = info.hashrate;
-            gpu["hash_count"] = info.hashCount;
-            gpuArray.push_back(std::move(gpu));
-            devices.insert(info.index);
-            gpuHashrate += info.recentHashrate;
-            gpuAverageHashrate += info.hashrate;
-        }
+    const auto health = miningHealth(std::chrono::steady_clock::now());
+    for (const auto& entry : health.fresh) {
+        const auto& info = entry.second.first;
+        nlohmann::json gpu;
+        gpu["index"] = info.index;
+        gpu["stream"] = info.streamIndex;
+        gpu["name"] = info.name;
+        gpu["memory_gib"] = info.memory;
+        gpu["memory_used_percent"] = info.usingMemory * 100.0;
+        // `hashrate` is the recent rate so every reader of this field (the console, the
+        // LED panel) sees a drop within a minute; the since-start figure moves to
+        // `average_hashrate`.
+        gpu["hashrate"] = info.recentHashrate;
+        gpu["average_hashrate"] = info.hashrate;
+        gpu["hash_count"] = info.hashCount;
+        gpuArray.push_back(std::move(gpu));
+        devices.insert(info.index);
+        gpuHashrate += info.recentHashrate;
+        gpuAverageHashrate += info.hashrate;
     }
 
     const auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
@@ -237,14 +192,9 @@ nlohmann::json getMinerDashboardData() {
         {"address", identity->userAddress}
     };
     result["engine"] = {
-        // A false `running` with `fatal_durability_failure` true means the miner is
-        // shutting down because it cannot persist finds — not an operator stop.
-        {"running", running.load()},
-        {"fatal_durability_failure", globalFatalDurabilityFailure.load()},
         {"uptime_seconds", uptime},
         {"difficulty", globalDifficulty.load()},
         {"gpu_devices", devices.size()},
-        {"cuda_streams", gpuArray.size()},
         {"cpu_workers", globalCpuWorkers.load()},
         {"gpu_hashrate", gpuHashrate},
         {"cpu_hashrate", cpuHashrate},
@@ -252,18 +202,22 @@ nlohmann::json getMinerDashboardData() {
         {"average_hashrate", gpuAverageHashrate + cpuHashrate},
         {"hashrate_window_seconds", 60}
     };
+    result["engine"].update(miningReadinessJson(health));
+    const auto counts = cachedJournalCounts();
     result["finds"] = {
         {"xnm", globalNormalBlockCount.load() + globalSuperBlockCount.load()},
         {"xuni", globalXuniBlockCount.load()},
         {"super", globalSuperBlockCount.load()},
-        {"rejected", globalFailedBlockCount.load()}
+        {"accepted", counts.acked_total},
+        {"rejected", counts.permanently_invalid},
+        {"dead", counts.dead_total}
     };
     result["delivery"] = {
         {"network", networkStateLabel(globalNetworkState.load())},
         {"last_submission", submissionStateLabel(globalLastSubmission.load())},
-        {"queued_xnm", globalQueuedXnm.load()},
-        {"queued_xuni", globalQueuedXuni.load()},
-        {"queued_total", globalQueuedXnm.load() + globalQueuedXuni.load()}
+        {"queued_xnm", counts.queued_xen11},
+        {"queued_xuni", counts.queued_xuni},
+        {"queued_total", counts.queued_xen11 + counts.queued_xuni}
     };
     result["console"] = {
         {"bind", globalDashboardBind},
@@ -280,7 +234,7 @@ nlohmann::json getStatData() {
     float totalHashrate = 0.0;
     size_t totalHashCount = 0;
 
-    std::lock_guard<std::mutex> guard(globalGpuInfosMutex);
+    const auto health = miningHealth(std::chrono::steady_clock::now());
 
     auto now = std::chrono::system_clock::now();
     auto uptime = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();
@@ -288,7 +242,7 @@ nlohmann::json getStatData() {
     // ROCm SMI on AMD). Absent or unsupported, the fields report as unavailable.
     const gputelemetry::TelemetrySession telemetry;
     unsigned int totalPower = 0;
-    for (const auto& gpuInfoPair : globalGpuInfos) {
+    for (const auto& gpuInfoPair : health.fresh) {
         const auto& gpuInfo = gpuInfoPair.second.first;
         nlohmann::json gpuJson;
         gpuJson["index"] = gpuInfo.index;
@@ -328,10 +282,11 @@ nlohmann::json getStatData() {
     result["difficulty"] = difficulty;
     result["gpus"] = gpuArray;
     result["uptime"] = uptime;
-    result["acceptedBlocks"] = globalNormalBlockCount.load() + globalSuperBlockCount.load();
+    const auto counts = cachedJournalCounts();
+    result["acceptedBlocks"] = counts.acked_total;
     result["normalBlocks"] = globalNormalBlockCount.load();
     result["superBlocks"] = globalSuperBlockCount.load();
-    result["rejectedBlocks"] = globalFailedBlockCount.load();
+    result["rejectedBlocks"] = counts.permanently_invalid;
     result["version"] = "2.0.0";
     if (!globalCustomName.empty()) {
         result["customName"] = globalCustomName;

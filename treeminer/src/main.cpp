@@ -211,7 +211,7 @@ int main(int argc, const char *const *argv)
     }
 
     bool executeTask = false;
-    bool donotupload = false;
+    bool uploadStats = false;
     static bool isTestFixedDiff = false;
     std::string deviceList = "";
     std::size_t cpuWorkerCount = 0;
@@ -221,7 +221,7 @@ int main(int argc, const char *const *argv)
     std::string displayMode = "logs";
     // Reachable on LAN / Vast.ai / Docker by default. Stats are operator telemetry,
     // not secrets — map port 42069 and open the printed URL. Use 127.0.0.1 to hide it.
-    std::string dashboardBind = "0.0.0.0";
+    std::string dashboardBind = "127.0.0.1";
 
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--execute") {
@@ -247,7 +247,8 @@ int main(int argc, const char *const *argv)
             ("ecoDevAddr", po::value<std::string>(), "set ecosystem developer address (will receive half of the total dev fee)")
             ("minerAddr", po::value<std::string>(), "set miner address")
             ("execute", "execute the miner otherwise it will run as a mointor server")
-            ("donotupload", "do not upload the data to the server")
+            ("upload-stats", "opt in to sending miner statistics to woodyminer.com")
+            ("donotupload", "disable statistics upload even with --upload-stats")
             ("device", po::value<std::string>(), "device index list[--device=1,2,7] to run the miner on")
             ("saveConfig", "update configuration file with console inputs")
             ("testFixedDiff", po::value<int>(), "run in test mode with a fixed difficulty")
@@ -270,7 +271,7 @@ int main(int argc, const char *const *argv)
             ("precomputedRefs", "use precomputed indexed-half ref table (default off; GPU golden required before live use)")
             ("cpuWorkers", po::value<int>(), "independent CPU sidecar mining workers (0 disables)")
             ("cpuMaxDifficulty", po::value<int>(), "CPU workers hash only while difficulty <= this ceiling; they idle above it and resume when it falls (default 100; 0 = no ceiling)")
-            ("dashboard-bind", po::value<std::string>(), "dashboard listen IP (default: 0.0.0.0 for Vast.ai/Docker/LAN; 127.0.0.1 for this machine only)")
+            ("dashboard-bind", po::value<std::string>(), "dashboard listen IP (default: 127.0.0.1; use a trusted interface for remote access)")
             ("dashboard-port", po::value<int>(), "dashboard listen port (default 42069; use 8080 if the host firewall already allows the old xen.pub API port)")
             ("display", po::value<std::string>(), "terminal display: logs, terminal, or prompt");
         po::variables_map vm;
@@ -465,8 +466,7 @@ int main(int argc, const char *const *argv)
                 }
             }
 
-            // Dashboard is LAN/cloud-reachable by default; config.txt can override the bind
-            // (e.g. to 127.0.0.1 for a private console). Command line wins over config.
+            // Bind locally unless configured otherwise. Command line wins over config.
             if (!vm.count("dashboard-bind")) {
                 const std::string configuredBind = configuredValue("dashboard_bind");
                 if (!configuredBind.empty()) {
@@ -624,9 +624,7 @@ int main(int argc, const char *const *argv)
             std::cout << "Configuration file updated with console inputs." << std::endl;
         }
 
-        if (vm.count("donotupload")) {
-            donotupload = true;
-        }
+        uploadStats = vm.count("upload-stats") && !vm.count("donotupload");
 
         if(vm.count("device")){
             deviceList = vm["device"].as<std::string>();
@@ -682,6 +680,11 @@ int main(int argc, const char *const *argv)
 
     auto devices = CudaDevice::getAllDevices();
     std::set<int> usedDevices = parseDeviceList(deviceList, CudaDevice::getAllDevices().size());
+    for (int device : usedDevices) {
+        for (std::size_t stream = 0; stream < globalCudaStreamsPerDevice; ++stream) {
+            expectedGpuStreams.insert(gpuStreamKey(device, static_cast<int>(stream)));
+        }
+    }
     std::ostringstream oss_usedDevices;
     for(auto iter = usedDevices.begin(); iter != usedDevices.end(); ++iter) {
         oss_usedDevices << *iter << ",";
@@ -832,9 +835,7 @@ int main(int argc, const char *const *argv)
 
         auto rec = findJournal->recoverOnStartup();
         // Seed the terminal status line's queued counters from the recovered journal.
-        const auto counts = findJournal->counts();
-        globalQueuedXnm = counts.queued_xen11;
-        globalQueuedXuni = counts.queued_xuni;
+        refreshJournalCounts(*findJournal);
         std::ostringstream recovered;
         recovered << "recovered"
                   << " | pending=" << rec.pending
@@ -921,9 +922,7 @@ int main(int argc, const char *const *argv)
                         break;
                 }
                 try {
-                    const auto counts = findJournal->counts();
-                    globalQueuedXnm = counts.queued_xen11;
-                    globalQueuedXuni = counts.queued_xuni;
+                    refreshJournalCounts(*findJournal);
                 } catch (const treeminer::JournalError&) {
                     // Outcome persistence succeeded; retain the last display count.
                 }
@@ -983,7 +982,7 @@ int main(int argc, const char *const *argv)
             }
             out.outage_ms = static_cast<long long>(manager.outageDurationMs());
             out.drain_rate_per_second = manager.drainRatePerSecond();
-            const treeminer::IFindJournal::Counts counts = journal.counts();
+            const auto counts = refreshJournalCounts(journal);
             out.pending = counts.pending;
             out.parked = counts.parked;
             out.quarantined = counts.quarantined;
@@ -1043,9 +1042,6 @@ int main(int argc, const char *const *argv)
         std::cout << "Running in TEST MODE with fixed difficulty " << globalDifficulty << std::endl;
     }
 
-    std::thread uploadThread(uploadGpuInfos);
-    uploadThread.detach();
-
     // Fallback-sink recovery WITHOUT a restart. A find in the sink is only worth anything
     // while its difficulty is still current (minutes), and a rig under systemd runs for
     // weeks, so the sink is re-imported in the background: every 30 s while anything is
@@ -1072,9 +1068,7 @@ int main(int argc, const char *const *argv)
                               "JOURNAL", "fallback sink imported while running | " + summary);
             logger.log("FALLBACK SINK IMPORTED " + summary);
             try {
-                const auto counts = findJournal->counts();
-                globalQueuedXnm = counts.queued_xen11;
-                globalQueuedXuni = counts.queued_xuni;
+                refreshJournalCounts(*findJournal);
             } catch (const treeminer::JournalError&) {
                 // The import itself is durable; the next outcome refreshes the display.
             }
@@ -1174,9 +1168,7 @@ int main(int argc, const char *const *argv)
 
         if (journaled) {
             try {
-                const auto counts = findJournal->counts();
-                globalQueuedXnm = counts.queued_xen11;
-                globalQueuedXuni = counts.queued_xuni;
+                refreshJournalCounts(*findJournal);
             } catch (const treeminer::JournalError&) {
                 // The durable append succeeded; the next outcome refreshes the display count.
             }
@@ -1251,7 +1243,7 @@ int main(int argc, const char *const *argv)
     {
         {
             std::lock_guard<std::mutex> lock(globalGpuInfosMutex);
-            const int statsKey = gpuinfo.index * 16 + gpuinfo.streamIndex;
+            const int statsKey = gpuStreamKey(gpuinfo.index, gpuinfo.streamIndex);
             const auto nowSteady = std::chrono::steady_clock::now();
             treeminer::RollingRate& recent = recentRates[statsKey];
             recent.add(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1340,7 +1332,7 @@ int main(int argc, const char *const *argv)
             if(globalXuniBlockCount > 0) {
                 stream << "  •  " << YELLOW << globalXuniBlockCount << " XUNI" << RESET;
             }
-            const std::size_t queued = globalQueuedXnm.load() + globalQueuedXuni.load();
+            const std::size_t queued = queuedFindCount();
             if (queued > 0) stream << "  •  " << queued << " queued";
             SubmissionLineStats submissionStats;
             if (globalSubmissionLineStatsProvider &&
@@ -1505,7 +1497,7 @@ int main(int argc, const char *const *argv)
         std::ofstream urlFile("dashboard.url", std::ios::trunc);
         urlFile << ready;
     }
-    if(!donotupload){
+    if (uploadStats) {
         std::thread uploadStatThread(UploadDataPeriodically, 60);
         uploadStatThread.detach();
     }

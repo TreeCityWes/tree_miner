@@ -305,6 +305,17 @@ void setupRoutes(treeminer::IFindJournal* journal,
         return response;
     });
 
+    // Local mining readiness is independent of pool availability. Finds can queue
+    // safely during an outage. /healthz remains the cheap HTTP liveness check.
+    CROW_ROUTE(s_app, "/readyz")
+    ([](){
+        const auto health = miningHealth(std::chrono::steady_clock::now());
+        crow::response response(health.ready() ? 200 : 503, miningReadinessJson(health).dump());
+        response.set_header("Content-Type", "application/json");
+        response.set_header("Cache-Control", "no-store");
+        return response;
+    });
+
     CROW_ROUTE(s_app, "/stats")
     ([](){
         crow::response response(getCachedStatsSnapshot());

@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <iostream>
 #include <sstream>
+#include <set>
+#include <nlohmann/json.hpp>
 
 #include "../ConsoleLog.h"
 
@@ -334,6 +336,7 @@ void SubmissionManager::observeDifficulty(std::uint32_t difficulty) {
         return;
     }
     invalid_difficulty_logged_.store(false);
+    std::unique_lock<std::mutex> observation(observation_mutex_);
     bool decreased = false;
     bool first_observation = false;
     std::optional<std::uint32_t> previous;
@@ -366,10 +369,15 @@ void SubmissionManager::observeDifficulty(std::uint32_t difficulty) {
     // some LATER decrease that may never come while difficulty trends upward. Recovering
     // them is the whole point of parking rather than dropping (PLAN §3.4). The UPDATE is
     // bounded to ParkedDifficulty rows with m >= current, so a no-op costs nothing.
-    if (decreased || first_observation) {
+    // A transient failure must survive a flat next poll. If the floor has risen
+    // since the failure, reconcile only rows eligible under that newer floor.
+    if (decreased || first_observation || unpark_pending_) {
+        unpark_pending_ = true;
         unparked = journal_.unparkForDifficulty(difficulty);
+        unpark_pending_ = false;
     }
-    if (!previous || *previous != difficulty) {
+    observation.unlock();
+    if (!previous || *previous != difficulty || unparked != 0) {
         const char* trend = new_trend == DifficultyTrend::Rising ? "rising"
                             : new_trend == DifficultyTrend::Falling ? "falling"
                             : new_trend == DifficultyTrend::Flat ? "flat"
@@ -539,34 +547,42 @@ std::string SubmissionManager::backoffTimeIso_(std::int32_t attempt_count,
 
 SubmissionManager::ConfirmBodyCheck SubmissionManager::confirmationMatches(
         const FindRecord& record, const std::string& body) {
-    // gpage.py:331-364 — a /get_block 200 body IS the stored row:
-    //   {block_id, hash_to_verify, key, account, created_at}
-    // Over plaintext HTTP a captive portal / transparent proxy / MITM can answer 200 to
-    // anything; treating transport-ok + 200 as proof would let it permanently suppress
-    // resubmission of real finds. So the body must positively identify OUR row:
-    //   1. it parses as a JSON object with a scalar "key", and
-    //   2. that key is byte-equal to the record's key (keys are lowercase 64-hex we
-    //      generated ourselves and echo verbatim, so byte equality is the right test —
-    //      any normalization here would only widen what an attacker may return), and
-    //   3. the row carries hash_to_verify and it is byte-equal to the record's immutable
-    //      hash (the key is derived from the hash, so a mismatch means the server holds
-    //      a DIFFERENT find under our key — credit theft or corruption, never ackable).
-    // The hash is REQUIRED: the key travels in the request URL, so a body that merely
-    // echoes it ({"key": "<ours>"}) is something any on-path party can fabricate, and
-    // Acked is terminal. The stored row always includes hash_to_verify.
-    auto key = extractJsonField(body, "key");
-    if (!key) {
-        return ConfirmBodyCheck::Malformed;
-    }
-    if (*key != record.payload.key) {
-        return ConfirmBodyCheck::KeyMismatch;
-    }
-    auto hash = extractJsonField(body, "hash_to_verify");
-    if (!hash) {
-        return ConfirmBodyCheck::Malformed;
-    }
-    if (*hash != record.payload.hash_to_verify) {
-        return ConfirmBodyCheck::HashMismatch;
+    // Acked is terminal. Consume the entire response and reject ambiguous top-level
+    // fields, including duplicates spelled with JSON escapes. A raw NUL can otherwise
+    // be interpreted as an end-of-input marker by the parser.
+    if (body.find('\0') != std::string::npos) return ConfirmBodyCheck::Malformed;
+    using Json = nlohmann::json;
+    std::set<std::string> fields;
+    bool duplicate = false;
+    const auto row = Json::parse(body, [&](int depth, Json::parse_event_t event, Json& value) {
+        if (depth == 1 && event == Json::parse_event_t::key &&
+            !fields.insert(value.get<std::string>()).second) {
+            duplicate = true;
+        }
+        return true;
+    }, false);
+    if (duplicate || !row.is_object()) return ConfirmBodyCheck::Malformed;
+    const auto key = row.find("key");
+    if (key == row.end() || !key->is_string()) return ConfirmBodyCheck::Malformed;
+    if (*key != record.payload.key) return ConfirmBodyCheck::KeyMismatch;
+    const auto hash = row.find("hash_to_verify");
+    if (hash == row.end() || !hash->is_string()) return ConfirmBodyCheck::Malformed;
+    if (*hash != record.payload.hash_to_verify) return ConfirmBodyCheck::HashMismatch;
+
+    // Older verifiers may omit the account. When supplied, match this find's
+    // original account (including fee routing), never the current mining identity.
+    const auto account = row.find("account");
+    if (account != row.end()) {
+        if (!account->is_string()) return ConfirmBodyCheck::Malformed;
+        const auto& actual = account->get_ref<const std::string&>();
+        const auto& expected = record.payload.account;
+        const auto lower = [](unsigned char ch) {
+            return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
+        };
+        if (!std::equal(actual.begin(), actual.end(), expected.begin(), expected.end(),
+                        [&](char a, char b) { return lower(a) == lower(b); })) {
+            return ConfirmBodyCheck::AccountMismatch;
+        }
     }
     return ConfirmBodyCheck::Confirmed;
 }
@@ -582,7 +598,7 @@ bool SubmissionManager::isBlockNotFoundBody(const std::string& body) {
 namespace {
 
 // One reason fragment per rejected-body case, appended to the record's status_reason so
-// the journal shows WHY a 200 was not trusted. All three outcomes keep the record
+// the journal shows WHY a 200 was not trusted. All outcomes keep the record
 // AcceptedUnconfirmed with the normal backoff: never Acked (nothing was proven), never
 // Pending (only the verifier's own 404 proves absence — it may genuinely hold the row).
 const char* confirmRejectReason(SubmissionManager::ConfirmBodyCheck check) {
@@ -590,6 +606,8 @@ const char* confirmRejectReason(SubmissionManager::ConfirmBodyCheck check) {
         case SubmissionManager::ConfirmBodyCheck::KeyMismatch:
             return "/get_block 200 body describes a different key — not a confirmation "
                    "of this record, remaining unconfirmed";
+        case SubmissionManager::ConfirmBodyCheck::AccountMismatch:
+            return "/get_block 200 credited a different account, remaining unconfirmed";
         case SubmissionManager::ConfirmBodyCheck::HashMismatch:
             return "/get_block 200 has our key but a DIFFERENT hash_to_verify — refusing "
                    "to ack, remaining unconfirmed";
@@ -911,7 +929,10 @@ SubmissionManager::StepResult SubmissionManager::submitStep_() {
             // normal backoff and let the confirmStep_ retry re-ask later. A hash mismatch
             // is the serious flavor — the server (or something between us and it) holds a
             // different find under our key — so it is additionally logged at Error.
-            if (body_check == ConfirmBodyCheck::HashMismatch) {
+            if (body_check == ConfirmBodyCheck::AccountMismatch) {
+                ConsoleLog::event(ConsoleLog::Level::Error, "CONFIRM",
+                                  confirmRejectReason(body_check));
+            } else if (body_check == ConfirmBodyCheck::HashMismatch) {
                 ConsoleLog::event(ConsoleLog::Level::Error, "CONFIRM",
                                   "hash_to_verify MISMATCH on /get_block for key=" +
                                   rec->payload.key +
@@ -1125,7 +1146,10 @@ SubmissionManager::StepResult SubmissionManager::confirmStep_() {
             // Same rule as the initial confirmation (finding 4): an unproven 200 keeps
             // the record AcceptedUnconfirmed with per-record backoff — never Acked,
             // never demoted to Pending.
-            if (body_check == ConfirmBodyCheck::HashMismatch) {
+            if (body_check == ConfirmBodyCheck::AccountMismatch) {
+                ConsoleLog::event(ConsoleLog::Level::Error, "CONFIRM",
+                                  confirmRejectReason(body_check));
+            } else if (body_check == ConfirmBodyCheck::HashMismatch) {
                 ConsoleLog::event(ConsoleLog::Level::Error, "CONFIRM",
                                   "hash_to_verify MISMATCH on /get_block for key=" +
                                   rec.payload.key +

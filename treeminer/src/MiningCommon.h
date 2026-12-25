@@ -8,7 +8,7 @@
 #include <string>
 #include <map>
 #include <memory>
-#include <chrono>
+#include <set>
 
 #include "submit/CircuitBreaker.h"
 
@@ -107,7 +107,6 @@ std::string fatalDurabilityFailureReason();
 extern std::atomic<int> globalNormalBlockCount;
 extern std::atomic<int> globalSuperBlockCount;
 extern std::atomic<int> globalXuniBlockCount;
-extern std::atomic<int> globalFailedBlockCount;
 
 extern std::chrono::system_clock::time_point start_time;
 extern std::atomic<long> globalHashCount;
@@ -127,8 +126,6 @@ enum class LastSubmissionState {
 	Failed,
 };
 
-extern std::atomic<std::size_t> globalQueuedXnm;
-extern std::atomic<std::size_t> globalQueuedXuni;
 extern std::atomic<LastSubmissionState> globalLastSubmission;
 extern std::atomic<treeminer::CircuitBreaker::State> globalNetworkState;
 extern std::atomic<std::size_t> globalCpuWorkers;
@@ -169,6 +166,19 @@ struct gpuInfo
 };
 extern std::map<int, std::pair<gpuInfo, std::chrono::steady_clock::time_point>> globalGpuInfos;
 extern std::mutex globalGpuInfosMutex;
+
+// Configured before startup validation so even a skipped device remains visible.
+constexpr int gpuStreamKey(int device, int stream) { return device * 16 + stream; }
+extern std::set<int> expectedGpuStreams;
+struct MiningHealth {
+    bool running, fatal;
+    std::size_t expected, missing = 0, stale = 0, stalled = 0;
+    decltype(globalGpuInfos) fresh;
+    bool ready() const {
+        return running && !fatal && expected > 0 && fresh.size() == expected && stalled == 0;
+    }
+};
+MiningHealth miningHealth(std::chrono::steady_clock::time_point now);
 
 // Snapshot of the durable-submission layer for the stats endpoint (PLAN §11.2). Kept as
 // plain data so StatReporter/LocalServer need no journal or submitter headers, and so the

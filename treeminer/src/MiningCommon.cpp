@@ -3,6 +3,7 @@
 #include "hashapi/HashApiTypes.h"
 
 #include <cstdint>
+#include <cmath>
 #include <map>
 #include <ctime>
 #include <memory>
@@ -143,11 +144,34 @@ std::function<bool(SubmissionLineStats&)> globalSubmissionLineStatsProvider;
 
 std::map<int, std::pair<gpuInfo, std::chrono::steady_clock::time_point>> globalGpuInfos;
 std::mutex globalGpuInfosMutex;
+std::set<int> expectedGpuStreams;
+
+MiningHealth miningHealth(std::chrono::steady_clock::time_point now) {
+    MiningHealth health{running.load(), globalFatalDurabilityFailure.load(),
+                        expectedGpuStreams.size(), 0, 0, 0, {}};
+    std::lock_guard<std::mutex> guard(globalGpuInfosMutex);
+    for (int key : expectedGpuStreams) {
+        const auto sample = globalGpuInfos.find(key);
+        if (sample == globalGpuInfos.end()) {
+            ++health.missing;
+        } else if (now - sample->second.second > std::chrono::minutes(2)) {
+            ++health.stale;
+        } else {
+            auto& info = health.fresh.insert(*sample).first->second.first;
+            if (!std::isfinite(info.recentHashrate) || info.recentHashrate <= 0) {
+                ++health.stalled;
+                // Invalid rates cannot poison totals or become JSON null.
+                info.recentHashrate = 0;
+            }
+            if (!std::isfinite(info.hashrate) || info.hashrate < 0) info.hashrate = 0;
+        }
+    }
+    return health;
+}
 
 std::atomic<int> globalNormalBlockCount = 0;
 std::atomic<int> globalSuperBlockCount = 0;
 std::atomic<int> globalXuniBlockCount = 0;
-std::atomic<int> globalFailedBlockCount = 0;
 
 std::atomic<long> globalHashCount = 0;
 std::chrono::system_clock::time_point start_time = std::chrono::system_clock::now();
@@ -157,14 +181,12 @@ std::size_t globalMaxBatchSize = 0; // 0 = auto (use all free GPU memory)
 std::size_t globalCudaStreamsPerDevice = 1;
 std::size_t globalWarpsPerBlock = 1;
 bool globalPrecomputedRefs = false;
-std::atomic<std::size_t> globalQueuedXnm{0};
-std::atomic<std::size_t> globalQueuedXuni{0};
 std::atomic<LastSubmissionState> globalLastSubmission{LastSubmissionState::None};
 std::atomic<treeminer::CircuitBreaker::State> globalNetworkState{
 	treeminer::CircuitBreaker::State::Closed};
 std::atomic<std::size_t> globalCpuWorkers{0};
 std::atomic<double> globalCpuHashrate{0.0};
-std::string globalDashboardBind = "0.0.0.0";
+std::string globalDashboardBind = "127.0.0.1";
 int globalDashboardPort = 42069;
 
 const char* submissionStateLabel(LastSubmissionState state)

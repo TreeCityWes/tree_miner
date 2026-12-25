@@ -1,4 +1,4 @@
-# Unit tests for the submission layer. Pure std — no CUDA, no vcpkg, no network.
+# Unit tests for the submission layer. Requires nlohmann_json (nlohmann-json3-dev on Ubuntu), no CUDA or network.
 #
 # Build standalone (no miner toolchain needed):
 #   cmake -S tests/unit/submit -B build-submit-tests

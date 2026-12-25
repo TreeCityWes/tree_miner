@@ -3,7 +3,7 @@
 **A GPU miner for [XenBlocks](https://xenblocks.io) (X1 Network).**
 Forked from [woodysoil/XenblocksMiner](https://github.com/woodysoil/XenblocksMiner) (MIT).
 
-Current source release: **v1.4.1**. See the [changelog](CHANGELOG.md) and
+Release baseline before the unreleased changes below: **v1.4.1**. See the [changelog](CHANGELOG.md) and
 [CUDA tuning guide](treeminer/docs/CUDA_TUNING.md) for measured tuning results
 and a reproducible benchmark workflow.
 
@@ -83,8 +83,42 @@ The AMD path is validated on an RX 7900 XTX (gfx1100, ROCm 7.2): digests match t
 Argon2 reference, all 27 CTest suites pass, and the miner sustains ~5.2 kH/s at
 difficulty 42069.
 
-The console is served on port `42069` by default (`--dashboard-port` to change,
-`--dashboard-bind 127.0.0.1` to keep it private to the machine).
+## Operations in the working tree (unreleased)
+
+The embedded console in `treeminer/src/DashboardPage.h` defaults to
+`http://127.0.0.1:42069`. This is separate from the platform web app.
+Explicit `--dashboard-bind` or `dashboard_bind` settings still apply. The deployment
+examples bind all interfaces. Restrict access to trusted monitors with a firewall.
+The unauthenticated API includes identity and console addresses even though the
+downloaded snapshot excludes them. Optional statistics reporting to woodyminer.com
+requires `--upload-stats`. The legacy `--donotupload` takes precedence. Mining
+submissions and platform connections are independent of this setting.
+
+- Use `/healthz` for HTTP liveness. Use `/readyz` for local mining readiness.
+  HTTP 503 covers startup, stopped mining, fatal durability errors and missing,
+  stale (over 120 seconds) or stalled GPU streams. Allow time for initial samples.
+- Monitor delivery independently via `/api/rig` and `/stats`. A pool outage can
+  coexist with healthy local mining. Accepted and rejected counts represent
+  journal acknowledgments and permanently invalid finds across both kinds.
+  Expired finds are separate. Counts refresh on journal activity and stats collection.
+- CPU test commands and dependencies are in `.github/workflows/cpu-tests.yml`.
+  These tests do not compile the GPU miner or exercise its HTTP routes end to end.
+
+### Journal recovery
+
+The optional user units in `treeminer/deploy/systemd/` assume this checkout is
+`~/tree_miner` and the journal is `runtime-live/treeminer-journal.db`. Verify paths
+before enabling the timer. It runs daily at 08:00 UTC and keeps seven successful
+snapshots in `~/maintenance/journal-snapshots`. Check the user service log for
+verification results. The script copies committed SQLite data including WAL changes,
+checks a separate restore and rotates only after success. Snapshots contain private
+find records. Arrange a separate encrypted off-host copy for disk failure protection.
+
+For recovery, stop all writers first and preserve the current database with its
+WAL, SHM and fallback files. Restore a copy into an empty directory, check
+`PRAGMA integrity_check` and compare the latest finds with existing records.
+Reconcile any newer submissions before switching paths and restarting the miner.
+Never put an old snapshot alongside unrelated WAL files.
 
 ## License
 
