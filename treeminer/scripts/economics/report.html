@@ -1,0 +1,78 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><title>TreeMiner · Mining economics</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#081417;color:#effbf6;font:15px/1.5 system-ui;font-variant-numeric:tabular-nums}
+main{max-width:1040px;margin:auto;padding:4vw 20px}header,.row{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+header,small,label,p{color:#abc4c5}b,output{color:#81f4c0}header b,h2{font:600 13px monospace;letter-spacing:1.5px;text-transform:uppercase}
+h1{font-size:clamp(30px,5vw,48px);letter-spacing:-.05em;margin:18px 0}h2{margin:0 0 16px}section{background:#102327;padding:22px;border:1px solid #254046;border-radius:16px;margin:12px 0}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr))}output{display:block;font-size:29px;font-weight:600;letter-spacing:-1px}
+input{display:block;width:100%;background:#081417;border:1px solid #496363;color:white;border-radius:7px;padding:11px;font-size:17px;margin-top:6px}
+#bars{height:115px;display:flex;align-items:end;gap:1%;border-bottom:1px solid #507778;margin:10px 0}i{background:#70dcb0;flex:1;border-radius:3px 3px 0 0}
+#cards>div{padding:12px 0;border-top:1px solid #284449}p{margin:10px 0 0;font-size:13px}.warn{color:#ffbf78}
+</style>
+<main><header><b>TreeMiner / Economics</b><span id="stamp"></span></header>
+<h1>Mining economics</h1>
+<section><div class="grid">
+<div>Energy cost / day<output id="cost"></output></div>
+<div>30-day cost<output id="month"></output></div>
+<div>After power / day<output id="net"></output></div>
+<div>Rate per kWh<output id="price"></output></div></div>
+<p id="note"></p></section>
+<section><div class="row"><h2>Confirmed finds · last 24 hours</h2><b id="counts"></b></div>
+<div id="bars" role="img" aria-label="Acknowledgments in each of the last 24 hours"></div>
+<div class="row"><small>24 hours ago</small><small>Hourly confirmations · UTC</small><small>Snapshot</small></div>
+<p>Only confirmations for the configured wallet are counted. Acknowledgments do not establish payment or token value.</p></section>
+<section><div class="row"><h2>GPU efficiency</h2><b id="rate"></b></div><div id="cards"></div><p>One power reading per GPU, with all streams combined. The GPU estimate excludes the host and power supply losses.</p></section>
+<section><h2>Cost inputs</h2><div class="grid">
+<label>Supply · ¢/kWh<input id="supply" type="number" min="0" step="any"></label>
+<label>Delivery · ¢/kWh<input id="delivery" type="number" min="0" step="any"></label>
+<label>Wall energy · kWh/24h<input id="wall" type="number" min="0" step="any" placeholder="Optional"></label>
+<label>24h payouts · USD<input id="income" type="number" min="0" step="any" placeholder="Unknown"></label>
+</div><p>Use usage-based charges from your bill. Enter metered energy and realized payouts for the same 24 hours. After-power income excludes hardware, fees and taxes. Inputs stay in this browser tab.</p>
+<p id="expiry" class="warn"></p></section>
+<p>Reopen the generated file for fresh readings. A snapshot older than 10 minutes is marked stale.</p></main>
+<script>
+const data=__DATA__;
+const el=id=>document.getElementById(id);
+const usd=n=>n===null?'—':n.toLocaleString('en-US',{style:'currency',currency:'USD'});
+function economics(d,supply,delivery,wall,income){
+ const watts=d.ready&&d.cards.length&&d.cards.every(c=>c.watts>0)?d.cards.reduce((n,c)=>n+c.watts,0):null;
+ const energy=wall??(watts===null?null:watts*24/1000);
+ const price=supply===null||delivery===null?null:supply+delivery;
+ const cost=energy===null||price===null?null:energy*price/100;
+ return {price,energy,cost,net:wall===null||income===null||cost===null?null:income-cost};
+}
+function update(){
+ const read=id=>{const v=el(id).valueAsNumber;return Number.isFinite(v)&&v>=0?v:null};
+ const wall=read('wall');
+ const x=economics(data,read('supply'),read('delivery'),wall,read('income'));
+ el('price').textContent=x.price===null?'—':x.price.toFixed(2)+'¢';
+ el('cost').textContent=usd(x.cost);
+ el('month').textContent=usd(x.cost===null?null:x.cost*30);
+ el('net').textContent=usd(x.net);
+ el('note').textContent=(x.energy===null?'No usable power sample':(wall===null?'GPU-only projection at steady load':'Metered wall energy')+' · '+x.energy.toFixed(2)+' kWh/day')+(x.net===null?'. Enter wall energy, rates and payouts for income after power.':'. Income uses your entered payouts.');
+}
+function freshness(){
+ const stale=Date.now()-Date.parse(data.at)>600000;
+ el('stamp').textContent=(stale?'STALE · ':'')+new Date(data.at).toLocaleString();
+ el('stamp').className=stale?'warn':'';
+}
+freshness();setInterval(freshness,60000);
+el('supply').value=data.supply??'';el('delivery').value=data.delivery??'';
+el('expiry').textContent=data.note;
+el('counts').textContent=data.counts.XEN11+' XNM  /  '+data.counts.XUNI+' XUNI';
+el('rate').textContent=(data.ready?'':'NOT READY · ')+(data.rate/1000).toFixed(2)+' kH/s';
+data.hourly.forEach((n,k)=>{
+ const bar=document.createElement('i');bar.style.height=n/Math.max(1,...data.hourly)*100+'%';
+ bar.title=new Date(Date.parse(data.at)-(24-k)*3600000).toISOString().slice(11,16)+' UTC · '+n+' confirmed';
+ el('bars').append(bar);
+});
+for(const c of data.cards){
+ const row=document.createElement('div');row.className='row';
+ for(const v of ['GPU '+c.index,(c.rate/1000).toFixed(2)+' kH/s',c.watts?c.watts.toFixed(1)+' W':'No power sample',c.watts?(c.rate/c.watts).toFixed(1)+' H/s/W':'—']){
+ const span=document.createElement('span');span.textContent=v;row.append(span)}
+ el('cards').append(row);
+}
+document.addEventListener('input',update);update();
+</script></html>

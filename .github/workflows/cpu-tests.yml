@@ -24,6 +24,9 @@ jobs:
             libssl-dev nlohmann-json3-dev python3-pytest nodejs
       - name: Check dashboard and journal backup
         run: /usr/bin/python3 -m pytest -q treeminer/tests/unit/test_dashboard_contract.py treeminer/tests/unit/test_backup_journal.py
+      - name: Test mining economics report
+        working-directory: treeminer/scripts/economics
+        run: /usr/bin/python3 -B -m unittest test_report
       - name: Configure CPU tests with assertions enabled
         run: |
           cmake -S treeminer -B build-ci -G Ninja \
